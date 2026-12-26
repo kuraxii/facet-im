@@ -1,19 +1,18 @@
 /**
- * 机器人生命周期管理器与 RPC 注册表。
+ * 机器人生命周期管理器与 RPC 注册表（完整支持 13 个 IM 渠道）。
  *
- * 统一托管微信与飞书适配器实例，维护实时连接状态、更新侧栏角标，并向前端暴露完整管理 RPC。
+ * 统一托管所有渠道适配器实例、微信与 WhatsApp 扫码会话、实时连接状态、侧栏角标以及
+ * 供 Facet 声明式原生页面消费的 `ui.render` / `channel.addBot` / `bot.*` RPC。
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { ImBridge } from "./bridge.ts";
-import { FeishuWsAdapter } from "./channels/feishu-ws.ts";
-import {
-	DEFAULT_WEIXIN_BASE_URL,
-	pollWeixinQrStatus,
-	startWeixinQrLogin,
-	WeixinIlinkAdapter,
-} from "./channels/weixin-ilink.ts";
+import { botSecretKey, deleteBotSecrets, getChannelSpec } from "./channels/catalog.ts";
+import { createAdapterForBot } from "./channels/factory.ts";
+import { DEFAULT_WEIXIN_BASE_URL, pollWeixinQrStatus, startWeixinQrLogin } from "./channels/weixin-ilink.ts";
+import { removeWhatsappAuthDir, startWhatsAppQrSession } from "./channels/whatsapp-baileys.ts";
 import { ImStateStore } from "./store.ts";
 import type {
+	BotChannel,
 	BotConfig,
 	BotConnectionStatus,
 	BotRuntimeView,
@@ -30,13 +29,10 @@ interface RuntimeMeta {
 	lastCheckedAt?: number;
 }
 
-/** 构造凭据存储键。 */
-function weixinTokenKey(botId: string): string {
-	return `weixin:${botId}:token`;
-}
-
-function feishuSecretKey(botId: string): string {
-	return `feishu:${botId}:secret`;
+interface PendingWhatsAppQr {
+	botId: string;
+	cancel: () => Promise<void>;
+	state: ActiveQrViewState;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,7 +47,8 @@ export class ImManager {
 	private readonly adapters = new Map<string, ImAdapter>();
 	private readonly metas = new Map<string, RuntimeMeta>();
 	private readonly pendingQr = new Map<string, { baseUrl: string }>();
-	private activeQr: ActiveQrViewState | undefined;
+	private activeWeixinQr: ActiveQrViewState | undefined;
+	private pendingWhatsAppQr: PendingWhatsAppQr | undefined;
 	private readonly expandedSessionBotIds = new Set<string>();
 
 	constructor(ctx: FacetPluginRuntimeContext) {
@@ -79,8 +76,13 @@ export class ImManager {
 		this.syncBadge();
 	}
 
-	/** 关闭：优雅停止所有活跃机器人适配器。 */
+	/** 关闭：优雅停止所有活跃适配器与未完成的扫码会话。 */
 	async stop(): Promise<void> {
+		if (this.pendingWhatsAppQr !== undefined) {
+			const wa = this.pendingWhatsAppQr;
+			this.pendingWhatsAppQr = undefined;
+			await wa.cancel().catch(() => undefined);
+		}
 		const entries = [...this.adapters.entries()];
 		this.adapters.clear();
 		await Promise.all(entries.map(async ([, adapter]) => await adapter.stop().catch(() => undefined)));
@@ -93,7 +95,8 @@ export class ImManager {
 			return buildImViewDocument({
 				navId,
 				bots: this.listViews(),
-				activeQr: this.activeQr,
+				activeWeixinQr: this.activeWeixinQr,
+				activeWhatsAppQr: this.pendingWhatsAppQr?.state,
 				expandedSessionBotIds: this.expandedSessionBotIds,
 				listBindings: (botId) => this.store.listBindings(botId),
 			});
@@ -116,6 +119,20 @@ export class ImManager {
 			bots: this.listViews(),
 		}));
 
+		// 通用表单渠道添加 RPC（覆盖 feishu / dingtalk / wecom / wecom-app / qq / slack / telegram / discord / matrix / imessage / email）
+		this.ctx.registerRpc("channel.addBot", async (params) => {
+			const input = isRecord(params) ? params : {};
+			const channel = typeof input.channel === "string" ? input.channel.trim() : "";
+			return await this.addFormBot(channel, input);
+		});
+
+		// 兼容旧飞书直连 RPC
+		this.ctx.registerRpc("feishu.addBot", async (params) => {
+			const input = isRecord(params) ? params : {};
+			return await this.addFormBot("feishu", input);
+		});
+
+		// 微信扫码登录流
 		this.ctx.registerRpc("weixin.qrStart", async (params) => {
 			const input = isRecord(params) ? params : {};
 			const baseUrl =
@@ -124,15 +141,15 @@ export class ImManager {
 					: DEFAULT_WEIXIN_BASE_URL;
 			const started = await startWeixinQrLogin(baseUrl);
 			this.pendingQr.set(started.qrcode, { baseUrl });
-			this.activeQr = { qrcode: started.qrcode, qrSvg: started.qrSvg, status: "wait" };
+			this.activeWeixinQr = { qrcode: started.qrcode, qrSvg: started.qrSvg, status: "wait" };
 			this.ctx.emitChanged();
 			return started;
 		});
 
 		this.ctx.registerRpc("weixin.qrCancel", () => {
-			if (this.activeQr !== undefined) {
-				this.pendingQr.delete(this.activeQr.qrcode);
-				this.activeQr = undefined;
+			if (this.activeWeixinQr !== undefined) {
+				this.pendingQr.delete(this.activeWeixinQr.qrcode);
+				this.activeWeixinQr = undefined;
 				this.ctx.emitChanged();
 			}
 			return { ok: true };
@@ -150,19 +167,23 @@ export class ImManager {
 			if (result.status !== "confirmed") {
 				if (result.status === "expired") {
 					this.pendingQr.delete(qrcode);
-					if (this.activeQr?.qrcode === qrcode) {
-						this.activeQr = { ...this.activeQr, status: "expired" };
+					if (this.activeWeixinQr?.qrcode === qrcode) {
+						this.activeWeixinQr = { ...this.activeWeixinQr, status: "expired" };
 						this.ctx.emitChanged();
 					}
-				} else if (result.status === "scaned" && this.activeQr?.qrcode === qrcode && this.activeQr.status !== "scaned") {
-					this.activeQr = { ...this.activeQr, status: "scaned" };
+				} else if (
+					result.status === "scaned" &&
+					this.activeWeixinQr?.qrcode === qrcode &&
+					this.activeWeixinQr.status !== "scaned"
+				) {
+					this.activeWeixinQr = { ...this.activeWeixinQr, status: "scaned" };
 					this.ctx.emitChanged();
 				}
 				return result;
 			}
 			this.pendingQr.delete(qrcode);
-			if (this.activeQr?.qrcode === qrcode) {
-				this.activeQr = undefined;
+			if (this.activeWeixinQr?.qrcode === qrcode) {
+				this.activeWeixinQr = undefined;
 			}
 			const botId = `wx-${randomUUID().slice(0, 8)}`;
 			const bot: BotConfig = {
@@ -174,7 +195,7 @@ export class ImManager {
 				baseUrl: result.baseUrl,
 				createdAt: Date.now(),
 			};
-			await this.ctx.secrets.set(weixinTokenKey(botId), result.botToken);
+			await this.ctx.secrets.set(botSecretKey("weixin", botId, "token"), result.botToken);
 			await this.store.upsertBot(bot);
 			void this.startBot(botId);
 			this.ctx.emitChanged();
@@ -185,32 +206,59 @@ export class ImManager {
 			};
 		});
 
-		this.ctx.registerRpc("feishu.addBot", async (params) => {
-			const input = isRecord(params) ? params : {};
-			const name = typeof input.name === "string" && input.name.trim().length > 0 ? input.name.trim() : "飞书机器人";
-			const appId = typeof input.appId === "string" ? input.appId.trim() : "";
-			const appSecret = typeof input.appSecret === "string" ? input.appSecret.trim() : "";
-			if (appId.length === 0 || appSecret.length === 0) {
-				throw new Error("App ID 和 App Secret 均不能为空");
+		// WhatsApp 扫码登录流
+		this.ctx.registerRpc("whatsapp.qrStart", async () => {
+			if (this.pendingWhatsAppQr !== undefined) {
+				const prev = this.pendingWhatsAppQr;
+				this.pendingWhatsAppQr = undefined;
+				await prev.cancel().catch(() => undefined);
 			}
-			const botId = `fs-${randomUUID().slice(0, 8)}`;
-			const bot: BotConfig = {
-				id: botId,
-				channel: "feishu",
-				name,
-				enabled: true,
-				accountLabel: appId,
-				createdAt: Date.now(),
-			};
-			await this.ctx.secrets.set(feishuSecretKey(botId), appSecret);
-			await this.store.upsertBot(bot);
-			void this.startBot(botId);
+			const botId = `wa-${randomUUID().slice(0, 8)}`;
+			const state: ActiveQrViewState = { qrcode: botId, qrSvg: "", status: "wait" };
+			const session = await startWhatsAppQrSession({
+				botId,
+				dataDir: this.ctx.dataDir,
+				onQrSvg: (qrSvg) => {
+					if (this.pendingWhatsAppQr?.botId !== botId) return;
+					this.pendingWhatsAppQr.state = { qrcode: botId, qrSvg, status: "wait" };
+					this.ctx.emitChanged();
+				},
+				onConnected: ({ accountJid, name }) => {
+					if (this.pendingWhatsAppQr?.botId !== botId) return;
+					this.pendingWhatsAppQr = undefined;
+					const bot: BotConfig = {
+						id: botId,
+						channel: "whatsapp",
+						name,
+						enabled: true,
+						accountLabel: accountJid,
+						createdAt: Date.now(),
+					};
+					void this.store.upsertBot(bot).then(() => {
+						void this.startBot(botId);
+						this.ctx.emitChanged();
+					});
+				},
+				onError: (message) => {
+					if (this.pendingWhatsAppQr?.botId !== botId) return;
+					this.pendingWhatsAppQr.state = { ...this.pendingWhatsAppQr.state, status: "expired" };
+					this.ctx.log.warn(`WhatsApp QR error: ${message}`);
+					this.ctx.emitChanged();
+				},
+			});
+			this.pendingWhatsAppQr = { botId, cancel: session.cancel, state };
 			this.ctx.emitChanged();
-			return {
-				bot: this.viewOf(bot),
-				bots: this.listViews(),
-				toast: { message: "飞书机器人已添加", tone: "ok" },
-			};
+			return { botId };
+		});
+
+		this.ctx.registerRpc("whatsapp.qrCancel", async () => {
+			if (this.pendingWhatsAppQr !== undefined) {
+				const prev = this.pendingWhatsAppQr;
+				this.pendingWhatsAppQr = undefined;
+				await prev.cancel().catch(() => undefined);
+				this.ctx.emitChanged();
+			}
+			return { ok: true };
 		});
 
 		this.ctx.registerRpc("bot.update", async (params) => {
@@ -308,10 +356,9 @@ export class ImManager {
 			}
 			await this.stopBot(botId);
 			await this.ctx.sessions.deleteOwnedSessions(botId).catch(() => undefined);
-			if (bot.channel === "weixin") {
-				await this.ctx.secrets.delete(weixinTokenKey(botId));
-			} else {
-				await this.ctx.secrets.delete(feishuSecretKey(botId));
+			await deleteBotSecrets(this.ctx.secrets, bot);
+			if (bot.channel === "whatsapp") {
+				await removeWhatsappAuthDir(this.ctx.dataDir, botId);
 			}
 			await this.store.removeBot(botId);
 			this.expandedSessionBotIds.delete(botId);
@@ -328,6 +375,65 @@ export class ImManager {
 		});
 	}
 
+	private async addFormBot(channelId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const spec = getChannelSpec(channelId);
+		if (spec === undefined || spec.authMode !== "form") {
+			throw new Error(`不支持通过表单添加的渠道: ${channelId}`);
+		}
+		for (const field of spec.fields) {
+			if (field.required) {
+				const raw = typeof input[field.name] === "string" ? String(input[field.name]).trim() : "";
+				if (raw.length === 0) {
+					throw new Error(`${field.label} 不能为空`);
+				}
+			}
+		}
+		const botId = `${spec.id.slice(0, 2)}-${randomUUID().slice(0, 8)}`;
+		const name =
+			typeof input.name === "string" && input.name.trim().length > 0 ? input.name.trim() : spec.defaultName;
+		const channelConfig: Record<string, string> = {};
+		for (const key of spec.configFields) {
+			const val = typeof input[key] === "string" ? String(input[key]).trim() : "";
+			if (val.length > 0) {
+				channelConfig[key] = val;
+			}
+		}
+		if (spec.id === "wecom-app") {
+			channelConfig.callbackSecret = randomBytes(16).toString("hex");
+			channelConfig.callbackHost = channelConfig.callbackHost || "127.0.0.1";
+			channelConfig.callbackPort = channelConfig.callbackPort || "30987";
+		}
+		const accountLabel =
+			(typeof input[spec.accountField] === "string" ? String(input[spec.accountField]).trim() : "") ||
+			channelConfig[spec.accountField] ||
+			name;
+
+		for (const secretField of spec.secretFields) {
+			const secretVal = typeof input[secretField] === "string" ? String(input[secretField]).trim() : "";
+			if (secretVal.length > 0) {
+				await this.ctx.secrets.set(botSecretKey(spec.id as BotChannel, botId, secretField), secretVal);
+			}
+		}
+
+		const bot: BotConfig = {
+			id: botId,
+			channel: spec.id,
+			name,
+			enabled: true,
+			accountLabel,
+			...(Object.keys(channelConfig).length > 0 ? { channelConfig } : {}),
+			createdAt: Date.now(),
+		};
+		await this.store.upsertBot(bot);
+		void this.startBot(botId);
+		this.ctx.emitChanged();
+		return {
+			bot: this.viewOf(bot),
+			bots: this.listViews(),
+			toast: { message: `${spec.label}机器人已添加`, tone: "ok" },
+		};
+	}
+
 	private async startBot(botId: string): Promise<void> {
 		const bot = this.store.getBot(botId);
 		if (bot === undefined) {
@@ -338,44 +444,23 @@ export class ImManager {
 		this.syncBadge();
 
 		try {
-			let adapter: ImAdapter;
-			if (bot.channel === "weixin") {
-				const token = await this.ctx.secrets.get(weixinTokenKey(botId));
-				if (!token) {
-					throw new Error("缺少微信 bot_token，请重新扫码绑定");
-				}
-				adapter = new WeixinIlinkAdapter({
-					botId,
-					botToken: token,
-					baseUrl: bot.baseUrl,
-					initialBuf: bot.getUpdatesBuf,
-					onBufUpdate: (buf) => {
-						void this.store.patchBot(botId, { getUpdatesBuf: buf });
-					},
-					onStatus: (status, error) => {
-						this.setMeta(botId, { status, ...(error === undefined ? {} : { error }), lastCheckedAt: Date.now() });
-						this.syncBadge();
-						this.ctx.emitChanged();
-					},
-					onMessage: (message) => this.bridge.handleMessage(message),
-				});
-			} else {
-				const secret = await this.ctx.secrets.get(feishuSecretKey(botId));
-				if (!secret) {
-					throw new Error("缺少飞书 App Secret，请移除后重新添加");
-				}
-				adapter = new FeishuWsAdapter({
-					botId,
-					appId: bot.accountLabel,
-					appSecret: secret,
-					onStatus: (status, error) => {
-						this.setMeta(botId, { status, ...(error === undefined ? {} : { error }), lastCheckedAt: Date.now() });
-						this.syncBadge();
-						this.ctx.emitChanged();
-					},
-					onMessage: (message) => this.bridge.handleMessage(message),
-				});
-			}
+			const adapter = await createAdapterForBot({
+				ctx: this.ctx,
+				bot,
+				onBufUpdate: (buf) => {
+					void this.store.patchBot(botId, { getUpdatesBuf: buf });
+				},
+				onStatus: (status, error) => {
+					this.setMeta(botId, {
+						status,
+						...(error === undefined ? {} : { error }),
+						lastCheckedAt: Date.now(),
+					});
+					this.syncBadge();
+					this.ctx.emitChanged();
+				},
+				onMessage: (message) => this.bridge.handleMessage(message),
+			});
 			this.adapters.set(botId, adapter);
 			await adapter.start();
 			this.setMeta(botId, { status: "online", lastCheckedAt: Date.now() });
@@ -407,7 +492,7 @@ export class ImManager {
 	}
 
 	private viewOf(bot: BotConfig): BotRuntimeView {
-		const meta = this.metas.get(bot.id) ?? { status: bot.enabled ? "offline" : "offline" };
+		const meta = this.metas.get(bot.id) ?? { status: "offline" as const };
 		return {
 			...bot,
 			status: meta.status,

@@ -1,52 +1,39 @@
-# IM 机器人（facet-im）
+# facet-im
 
-面向 [Facet](https://github.com/kuraxii/facet) 的独立宿主插件，首期支持 **微信（iLink Bot 扫码登录）** 与 **飞书（WebSocket 长连接）**。
+Facet 宿主插件：将 **13 个 IM 渠道**（完整对齐 `dsh-im`）接入 Facet，在聊天软件里直接驱动本地隐藏会话（侧栏不可见）。采用 Facet 声明式原生页面（`mode: "declarative"`），零独立前端代码，100% 融入 Facet 主题与组件体系。
 
-所有机器人凭据仅通过 Facet 的 `ctx.secrets`（`0600`）存储在主机本地，绝不回传前端；每个对话自动绑定为 Facet 的隐藏归属会话（`hidden: true`），不污染主侧栏收件箱，也可在管理页随时点击「打开会话」切回桌面端查看完整对话与 Diff。
+## 支持渠道
 
-## 安装方式
+| 渠道 | 接入方式 | 传输协议 |
+| :--- | :--- | :--- |
+| 微信 | 扫码授权 | iLink Bot 长轮询 |
+| 飞书 | App ID + App Secret | 官方 SDK WebSocket 长连接 |
+| 钉钉 | Client ID + Client Secret | `dingtalk-stream` 长连接 |
+| 企业微信 | Bot ID + Secret | `@wecom/aibot-node-sdk` WebSocket |
+| 企业微信应用 | Corp ID + Agent ID + 回调密钥 | 共享 HTTP 回调 + `cgi-bin` API |
+| QQ | AppID + AppSecret | `@tencent-connect/qqbot-nodejs` WebSocket |
+| Slack | Bot Token + App Token | Socket Mode (`ws`) + Web API |
+| Telegram | Bot Token | Bot API 长轮询 |
+| Discord | Bot Token | Gateway v10 (`ws`) + REST API |
+| WhatsApp | 扫码授权 | `@whiskeysockets/baileys` 多设备协议 |
+| Matrix | Homeserver + Access Token | Client-Server v3 `/sync` 长轮询 |
+| iMessage | 本机监听（仅 macOS） | `chat.db` SQLite + AppleScript |
+| 邮箱 | IMAP + SMTP 账号 | `imapflow` + `mailparser` + `nodemailer` |
 
-- **Git 地址安装**：在 Facet 左侧栏打开 **插件 → 添加插件**，输入：
-  ```text
-  https://github.com/kuraxii/facet-im.git
-  ```
-- **本地开发直挂**：点击 **插件 → 添加插件 → 选择目录**，选择本仓库根目录即可。
+## 会话指令
 
-## 微信接入
+在任意已接入的聊天中发送：
 
-1. 在插件页左侧选择 **微信**；
-2. 点击 **扫码接入机器人**，使用手机微信扫描二维码并在手机端确认授权；
-3. 绑定成功后机器人自动上线（通过腾讯 iLink Bot API 长轮询收发消息）。
+- `/new`：开启新会话
+- `/stop`：立即中止当前回合
+- `/model <provider/id>`：切换当前会话模型
+- `/thinking <level>`：切换思考档位
+- `/cwd <path>`：切换工作目录
+- `/status`：查看当前绑定状态
+- `/help`：显示帮助
 
-> 说明：你的微信账号需已获得“微信机器人 / 插件”灰度入口（可在手机微信「我 → 设置 → 插件」查看）。
+## 安全说明
 
-## 飞书接入
-
-1. 前往 [飞书开放平台](https://open.feishu.cn/app) 创建「企业自建应用」，开启 **机器人** 能力；
-2. 在「权限管理」中开通消息收发权限（至少包括 `im:message`、`im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`）；
-3. 在「事件与回调」中选择 **使用长连接接收事件**（无需公网域名），订阅事件 `im.message.receive_v1`；
-4. 发布应用版本后，在插件页左侧选择 **飞书 → 添加飞书机器人**，填入 App ID 与 App Secret 即可自动建立 WebSocket 长连接。
-
-## 聊天内置指令
-
-| 指令 | 作用 |
-| :--- | :--- |
-| `/new` | 新建一个隐藏会话并重新绑定当前聊天 |
-| `/stop` | 中止当前正在执行的 Agent 回合 |
-| `/model` | 查看当前模型与主机可用模型 |
-| `/model <关键词>` | 按提供方或模型 ID 关键词切换当前会话模型 |
-| `/thinking <档位>` | 切换思考档位（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`） |
-| `/cwd <绝对路径>` | 切换本机器人后续新建会话的默认工作目录 |
-| `/status` | 查看当前机器人、会话与配置状态 |
-| `/help` | 显示全部指令说明 |
-
-## 本地开发
-
-```bash
-npm install
-npm run typecheck
-npm run test
-npm run build
-```
-
-仓库已包含打包产物 `dist/server.mjs` 与 `dist/ui/`，提交改动前请先执行 `npm run build` 更新产物。
+- 所有敏感凭据（Token、Secret、密码、AESKey）均写入 Facet `ctx.secrets`（`.secrets/facet-im.json`，`0600`），不回传前端。
+- WhatsApp 多设备凭据独立存放在 `<dataDir>/whatsapp/<botId>/`，移除机器人时自动清理。
+- 所有 IM 会话均为 `hidden: true`，不污染主侧栏会话列表；可在插件卡片「会话」展开并一键在主栏打开查看。

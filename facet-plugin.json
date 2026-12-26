@@ -1,8 +1,8 @@
 {
   "id": "facet-im",
   "name": "IM 机器人",
-  "version": "0.1.0",
-  "description": "将微信（扫码登录）与飞书（WebSocket 长连接）接入 Facet，在聊天软件里直接驱动本地隐藏会话。",
+  "version": "0.2.0",
+  "description": "完整接入微信、飞书、钉钉、企业微信、企业微信自建应用、QQ、Slack、Telegram、Discord、WhatsApp、Matrix、iMessage 与邮箱（IMAP/SMTP）13 个渠道。",
   "icon": "message-square",
   "entry": "./dist/server.mjs",
   "readme": "README.md",

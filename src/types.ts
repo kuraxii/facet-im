@@ -120,8 +120,21 @@ export interface FacetPluginRuntimeContext {
 	readonly sessions: PluginSessionsFacade;
 }
 
-/** 支持的 IM 渠道标识。 */
-export type BotChannel = "weixin" | "feishu";
+/** 支持的 IM 渠道标识（完整对齐 `dsh-im` 13 平台）。 */
+export type BotChannel =
+	| "weixin"
+	| "feishu"
+	| "dingtalk"
+	| "wecom"
+	| "wecom-app"
+	| "qq"
+	| "slack"
+	| "telegram"
+	| "discord"
+	| "whatsapp"
+	| "matrix"
+	| "imessage"
+	| "email";
 
 /** 机器人连接状态。 */
 export type BotConnectionStatus = "online" | "connecting" | "offline" | "error";
@@ -142,6 +155,8 @@ export interface BotConfig {
 	baseUrl?: string;
 	/** 微信长轮询同步游标 */
 	getUpdatesBuf?: string;
+	/** 非敏感渠道专有配置（如 `homeserverUrl`、`callbackPort`、`imapHost`、`smtpHost`、`dbPath` 等） */
+	channelConfig?: Record<string, string>;
 	/** 默认工作目录 */
 	cwd?: string;
 	/** 默认模型 */

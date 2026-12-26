@@ -3,6 +3,7 @@
  *
  * 负责指令处理、会话绑定与失效回退重建、单聊天串行排队、流式输出收集及回合终局回复。
  */
+import { getChannelSpec } from "./channels/catalog.ts";
 import { extractAssistantText, IM_HELP_TEXT, parseImCommand, splitMessageChunks } from "./commands.ts";
 import { chatBindingKey, type ImStateStore } from "./store.ts";
 import type {
@@ -101,7 +102,8 @@ export class ImBridge {
 		message: InboundMessage,
 		text: string,
 	): Promise<void> {
-		const chunks = splitMessageChunks(text);
+		const maxChars = getChannelSpec(message.channel)?.maxChunkChars ?? 3500;
+		const chunks = splitMessageChunks(text, maxChars);
 		for (const chunk of chunks) {
 			await adapter.sendText(message.chatId, chunk, {
 				replyTo: message.messageId,

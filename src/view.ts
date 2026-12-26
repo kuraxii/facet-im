@@ -1,16 +1,18 @@
 /**
- * `facet-im` 声明式原生页面视图构造器。
+ * `facet-im` 声明式原生页面视图构造器（完整 13 渠道）。
  *
  * 输出符合 Facet `PluginViewDocument` 契约的纯 JSON 结构，由宿主原生组件直接渲染；
  * 本模块不依赖 Node I/O 或 DOM，便于直接单元测试。
  */
+import { CHANNEL_CATALOG, type ChannelSpec, getChannelSpec } from "./channels/catalog.ts";
+import { wecomAppCallbackPath } from "./channels/wecom-app.ts";
 import type { BotChannel, BotRuntimeView, ChatBinding } from "./types.ts";
 
-/** 当前进行中的微信扫码会话状态。 */
+/** 当前进行中的扫码会话状态（微信 / WhatsApp 共用）。 */
 export interface ActiveQrViewState {
-	/** 服务端返回的二维码轮询令牌 */
+	/** 轮询或临时会话标识 */
 	qrcode: string;
-	/** 已生成的二维码 SVG 文本 */
+	/** 已生成的二维码 SVG 文本（WhatsApp 等待首个 QR 时可能为空串） */
 	qrSvg: string;
 	/** 扫码状态 */
 	status: "wait" | "scaned" | "expired";
@@ -23,7 +25,9 @@ export interface BuildImViewInput {
 	/** 全部机器人运行态列表 */
 	bots: readonly BotRuntimeView[];
 	/** 正在进行的微信扫码会话 */
-	activeQr?: ActiveQrViewState;
+	activeWeixinQr?: ActiveQrViewState;
+	/** 正在进行的 WhatsApp 扫码会话 */
+	activeWhatsAppQr?: ActiveQrViewState;
 	/** 已展开会话子列表的机器人 ID 集合 */
 	expandedSessionBotIds: ReadonlySet<string>;
 	/** 按机器人读取隐藏会话绑定记录 */
@@ -43,6 +47,57 @@ function buildBotCard(
 	isExpanded: boolean,
 	bindings: readonly ChatBinding[],
 ): Record<string, unknown> {
+	const rows: Record<string, unknown>[] = [
+		{
+			id: `${bot.id}-name`,
+			kind: "text",
+			label: "名称",
+			value: bot.name,
+			valueField: "name",
+			rpc: { method: "bot.update", params: { botId: bot.id } },
+		},
+		{
+			id: `${bot.id}-cwd`,
+			kind: "directory",
+			label: "默认工作目录",
+			value: bot.cwd ?? "",
+			placeholder: "宿主默认",
+			buttonLabel: "选择目录",
+			valueField: "cwd",
+			rpc: { method: "bot.update", params: { botId: bot.id } },
+		},
+		{
+			id: `${bot.id}-model`,
+			kind: "model",
+			label: "默认模型",
+			value: bot.model ?? null,
+			defaultLabel: "跟随默认模型",
+			valueField: "model",
+			rpc: { method: "bot.update", params: { botId: bot.id } },
+		},
+		{
+			id: `${bot.id}-thinking`,
+			kind: "thinking",
+			label: "思考档位",
+			value: bot.thinkingLevel ?? null,
+			defaultLabel: "跟随默认",
+			valueField: "thinkingLevel",
+			rpc: { method: "bot.update", params: { botId: bot.id } },
+		},
+	];
+
+	if (bot.channel === "wecom-app" && bot.channelConfig?.callbackSecret) {
+		const host = bot.channelConfig.callbackHost || "127.0.0.1";
+		const port = bot.channelConfig.callbackPort || "30987";
+		rows.push({
+			id: `${bot.id}-callback`,
+			kind: "readonly",
+			label: "回调地址",
+			value: `http://${host}:${port}${wecomAppCallbackPath(bot.id, bot.channelConfig.callbackSecret)}`,
+			mono: true,
+		});
+	}
+
 	return {
 		type: "card",
 		id: `bot-${bot.id}`,
@@ -57,44 +112,7 @@ function buildBotCard(
 			},
 		},
 		...(bot.error ? { error: bot.error } : {}),
-		rows: [
-			{
-				id: `${bot.id}-name`,
-				kind: "text",
-				label: "名称",
-				value: bot.name,
-				valueField: "name",
-				rpc: { method: "bot.update", params: { botId: bot.id } },
-			},
-			{
-				id: `${bot.id}-cwd`,
-				kind: "directory",
-				label: "默认工作目录",
-				value: bot.cwd ?? "",
-				placeholder: "宿主默认",
-				buttonLabel: "选择目录",
-				valueField: "cwd",
-				rpc: { method: "bot.update", params: { botId: bot.id } },
-			},
-			{
-				id: `${bot.id}-model`,
-				kind: "model",
-				label: "默认模型",
-				value: bot.model ?? null,
-				defaultLabel: "跟随默认模型",
-				valueField: "model",
-				rpc: { method: "bot.update", params: { botId: bot.id } },
-			},
-			{
-				id: `${bot.id}-thinking`,
-				kind: "thinking",
-				label: "思考档位",
-				value: bot.thinkingLevel ?? null,
-				defaultLabel: "跟随默认",
-				valueField: "thinkingLevel",
-				rpc: { method: "bot.update", params: { botId: bot.id } },
-			},
-		],
+		rows,
 		footer: {
 			leading: [
 				{
@@ -152,86 +170,81 @@ function buildBotCard(
 	};
 }
 
-function buildFeishuAddAction(): Record<string, unknown> {
+function buildAddAction(spec: ChannelSpec): Record<string, unknown> {
+	if (spec.id === "weixin") {
+		return {
+			id: "weixin-qr-start",
+			label: spec.addLabel,
+			variant: "primary",
+			size: "md",
+			icon: "qr-code",
+			rpc: { method: "weixin.qrStart" },
+		};
+	}
+	if (spec.id === "whatsapp") {
+		return {
+			id: "whatsapp-qr-start",
+			label: spec.addLabel,
+			variant: "primary",
+			size: "md",
+			icon: "qr-code",
+			rpc: { method: "whatsapp.qrStart" },
+		};
+	}
 	return {
-		id: "feishu-add",
-		label: "添加飞书机器人",
+		id: `${spec.id}-add`,
+		label: spec.addLabel,
 		variant: "primary",
 		size: "md",
 		icon: "plus",
 		openModal: {
-			title: "添加飞书机器人",
-			fields: [
-				{
-					kind: "text",
-					name: "name",
-					label: "机器人名称",
-					placeholder: "飞书机器人",
-					defaultValue: "飞书机器人",
-					required: true,
-				},
-				{
-					kind: "text",
-					name: "appId",
-					label: "App ID",
-					placeholder: "cli_xxxxxxxx",
-					required: true,
-					columns: 2,
-				},
-				{
-					kind: "password",
-					name: "appSecret",
-					label: "App Secret",
-					placeholder: "仅写入本机私有凭据",
-					required: true,
-					columns: 2,
-				},
-			],
+			title: spec.modalTitle ?? spec.addLabel,
+			fields: spec.fields,
 			submitLabel: "保存并连接",
-			rpc: { method: "feishu.addBot" },
+			rpc: { method: "channel.addBot", params: { channel: spec.id } },
 		},
-	};
-}
-
-function buildWeixinAddAction(): Record<string, unknown> {
-	return {
-		id: "weixin-qr-start",
-		label: "扫码接入机器人",
-		variant: "primary",
-		size: "md",
-		icon: "qr-code",
-		rpc: { method: "weixin.qrStart" },
 	};
 }
 
 /** 根据当前运行态生成供 Facet 宿主原生渲染的 `PluginViewDocument` JSON。 */
 export function buildImViewDocument(input: BuildImViewInput): Record<string, unknown> {
-	const activeChannel: BotChannel = input.navId === "feishu" ? "feishu" : "weixin";
-	const wxCount = input.bots.filter((bot) => bot.channel === "weixin").length;
-	const fsCount = input.bots.filter((bot) => bot.channel === "feishu").length;
+	const spec = getChannelSpec(input.navId ?? "weixin") ?? CHANNEL_CATALOG[0]!;
+	const activeChannel: BotChannel = spec.id;
 	const channelBots = input.bots.filter((bot) => bot.channel === activeChannel);
 	const blocks: Record<string, unknown>[] = [];
 
-	const showQr = activeChannel === "weixin" && input.activeQr !== undefined;
-	if (showQr && input.activeQr !== undefined) {
+	const activeQr =
+		activeChannel === "weixin"
+			? input.activeWeixinQr
+			: activeChannel === "whatsapp"
+				? input.activeWhatsAppQr
+				: undefined;
+
+	const showQr = activeQr !== undefined;
+	if (showQr && activeQr !== undefined) {
+		const isWhatsapp = activeChannel === "whatsapp";
 		const hint =
-			input.activeQr.status === "scaned"
+			activeQr.status === "scaned"
 				? "已在手机扫码，请点击确认"
-				: input.activeQr.status === "expired"
+				: activeQr.status === "expired"
 					? "二维码已过期，请重试"
-					: "请用手机微信扫描二维码授权";
+					: activeQr.qrSvg.length === 0
+						? "正在生成二维码，请稍候…"
+						: isWhatsapp
+							? "请用手机 WhatsApp「已关联设备」扫描二维码"
+							: "请用手机微信扫描二维码授权";
 		blocks.push({
 			type: "qr",
-			id: "weixin-qr",
-			qrSvg: input.activeQr.qrSvg,
+			id: `${activeChannel}-qr`,
+			qrSvg: activeQr.qrSvg || `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>`,
 			hint,
 			actions: [
 				{
-					id: "weixin-qr-cancel",
+					id: `${activeChannel}-qr-cancel`,
 					label: "取消",
 					variant: "ghost",
 					size: "sm",
-					rpc: { method: "weixin.qrCancel" },
+					rpc: { method: isWhatsapp ? "whatsapp.qrCancel" : "weixin.qrCancel" },
 				},
 			],
 		});
@@ -242,9 +255,9 @@ export function buildImViewDocument(input: BuildImViewInput): Record<string, unk
 			blocks.push({
 				type: "empty",
 				id: `${activeChannel}-empty`,
-				icon: activeChannel === "weixin" ? "message-square" : "send",
-				message: activeChannel === "weixin" ? "暂未接入微信机器人" : "暂未接入飞书机器人",
-				action: activeChannel === "weixin" ? buildWeixinAddAction() : buildFeishuAddAction(),
+				icon: spec.icon,
+				message: spec.emptyMessage,
+				action: buildAddAction(spec),
 			});
 		}
 	} else {
@@ -254,21 +267,28 @@ export function buildImViewDocument(input: BuildImViewInput): Record<string, unk
 		}
 	}
 
-	return {
-		title: "IM 机器人",
-		subtitle: "v0.1.0",
-		nav: [
-			{ id: "weixin", label: "微信", icon: "message-square", count: wxCount },
-			{ id: "feishu", label: "飞书", icon: "send", count: fsCount },
-		],
-		activeNavId: activeChannel,
-		headerActions: [activeChannel === "weixin" ? buildWeixinAddAction() : buildFeishuAddAction()],
-		blocks,
-		...(showQr && input.activeQr !== undefined && input.activeQr.status !== "expired"
+	const pollMeta =
+		activeChannel === "weixin" && activeQr && activeQr.status !== "expired"
 			? {
 					pollIntervalMs: 2000,
-					pollRpc: { method: "weixin.qrPoll", params: { qrcode: input.activeQr.qrcode } },
+					pollRpc: { method: "weixin.qrPoll", params: { qrcode: activeQr.qrcode } },
 				}
-			: {}),
+			: activeChannel === "whatsapp" && activeQr && activeQr.status !== "expired"
+				? { pollIntervalMs: 2000 }
+				: {};
+
+	return {
+		title: "IM 机器人",
+		subtitle: "v0.2.0",
+		nav: CHANNEL_CATALOG.map((item) => ({
+			id: item.id,
+			label: item.label,
+			icon: item.icon,
+			count: input.bots.filter((bot) => bot.channel === item.id).length,
+		})),
+		activeNavId: activeChannel,
+		headerActions: [buildAddAction(spec)],
+		blocks,
+		...pollMeta,
 	};
 }
