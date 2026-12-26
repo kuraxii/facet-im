@@ -1,0 +1,21 @@
+{
+  "id": "facet-im",
+  "name": "IM 机器人",
+  "version": "0.1.0",
+  "description": "将微信（扫码登录）与飞书（WebSocket 长连接）接入 Facet，在聊天软件里直接驱动本地隐藏会话。",
+  "icon": "message-square",
+  "entry": "./dist/server.mjs",
+  "readme": "README.md",
+  "permissions": ["sessions", "secrets", "network"],
+  "ui": {
+    "pages": [
+      {
+        "id": "main",
+        "title": "IM 机器人",
+        "icon": "message-square",
+        "entry": "./dist/ui/index.html",
+        "sidebarDefault": true
+      }
+    ]
+  }
+}
