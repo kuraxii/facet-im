@@ -1,9 +1,9 @@
 /**
- * 构建脚本：将 `src/server.ts` 打包为自包含 ESM `dist/server.mjs`，并拷贝 `ui/` 到 `dist/ui/`。
+ * 构建脚本：将 `src/server.ts` 打包为自包含 ESM `dist/server.mjs`。
  *
- * 打包结果直接随仓库提交，Facet 通过 Git URL 克隆或本地目录直挂时均无需再跑 `npm install`。
+ * `facet-im` 采用 Facet 声明式原生页面模式（`mode: "declarative"`），无需再打包或拷贝 `ui/`。
  */
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
 
@@ -11,7 +11,7 @@ const root = resolve(import.meta.dirname, "..");
 const distDir = join(root, "dist");
 
 rmSync(distDir, { recursive: true, force: true });
-mkdirSync(join(distDir, "ui"), { recursive: true });
+mkdirSync(distDir, { recursive: true });
 
 await esbuild.build({
 	entryPoints: [join(root, "src", "server.ts")],
@@ -34,5 +34,4 @@ await esbuild.build({
 	logLevel: "info",
 });
 
-cpSync(join(root, "ui"), join(distDir, "ui"), { recursive: true });
-console.log("[facet-im] built dist/server.mjs and dist/ui/");
+console.log("[facet-im] built dist/server.mjs");

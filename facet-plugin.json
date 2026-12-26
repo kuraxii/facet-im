@@ -13,7 +13,8 @@
         "id": "main",
         "title": "IM 机器人",
         "icon": "message-square",
-        "entry": "./dist/ui/index.html",
+        "mode": "declarative",
+        "viewRpc": "ui.render",
         "sidebarDefault": true
       }
     ]

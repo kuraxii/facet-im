@@ -22,6 +22,7 @@ import type {
 	ModelRef,
 	ThinkingLevel,
 } from "./types.ts";
+import { type ActiveQrViewState, buildImViewDocument } from "./view.ts";
 
 interface RuntimeMeta {
 	status: BotConnectionStatus;
@@ -50,6 +51,8 @@ export class ImManager {
 	private readonly adapters = new Map<string, ImAdapter>();
 	private readonly metas = new Map<string, RuntimeMeta>();
 	private readonly pendingQr = new Map<string, { baseUrl: string }>();
+	private activeQr: ActiveQrViewState | undefined;
+	private readonly expandedSessionBotIds = new Set<string>();
 
 	constructor(ctx: FacetPluginRuntimeContext) {
 		this.ctx = ctx;
@@ -84,6 +87,31 @@ export class ImManager {
 	}
 
 	private registerRpcs(): void {
+		this.ctx.registerRpc("ui.render", (params) => {
+			const input = isRecord(params) ? params : {};
+			const navId = typeof input.navId === "string" ? input.navId : undefined;
+			return buildImViewDocument({
+				navId,
+				bots: this.listViews(),
+				activeQr: this.activeQr,
+				expandedSessionBotIds: this.expandedSessionBotIds,
+				listBindings: (botId) => this.store.listBindings(botId),
+			});
+		});
+
+		this.ctx.registerRpc("ui.toggleSessions", (params) => {
+			const input = isRecord(params) ? params : {};
+			const botId = typeof input.botId === "string" ? input.botId : "";
+			if (botId.length > 0) {
+				if (this.expandedSessionBotIds.has(botId)) {
+					this.expandedSessionBotIds.delete(botId);
+				} else {
+					this.expandedSessionBotIds.add(botId);
+				}
+			}
+			return { expanded: this.expandedSessionBotIds.has(botId) };
+		});
+
 		this.ctx.registerRpc("getState", () => ({
 			bots: this.listViews(),
 		}));
@@ -96,7 +124,18 @@ export class ImManager {
 					: DEFAULT_WEIXIN_BASE_URL;
 			const started = await startWeixinQrLogin(baseUrl);
 			this.pendingQr.set(started.qrcode, { baseUrl });
+			this.activeQr = { qrcode: started.qrcode, qrSvg: started.qrSvg, status: "wait" };
+			this.ctx.emitChanged();
 			return started;
+		});
+
+		this.ctx.registerRpc("weixin.qrCancel", () => {
+			if (this.activeQr !== undefined) {
+				this.pendingQr.delete(this.activeQr.qrcode);
+				this.activeQr = undefined;
+				this.ctx.emitChanged();
+			}
+			return { ok: true };
 		});
 
 		this.ctx.registerRpc("weixin.qrPoll", async (params) => {
@@ -111,10 +150,20 @@ export class ImManager {
 			if (result.status !== "confirmed") {
 				if (result.status === "expired") {
 					this.pendingQr.delete(qrcode);
+					if (this.activeQr?.qrcode === qrcode) {
+						this.activeQr = { ...this.activeQr, status: "expired" };
+						this.ctx.emitChanged();
+					}
+				} else if (result.status === "scaned" && this.activeQr?.qrcode === qrcode && this.activeQr.status !== "scaned") {
+					this.activeQr = { ...this.activeQr, status: "scaned" };
+					this.ctx.emitChanged();
 				}
 				return result;
 			}
 			this.pendingQr.delete(qrcode);
+			if (this.activeQr?.qrcode === qrcode) {
+				this.activeQr = undefined;
+			}
 			const botId = `wx-${randomUUID().slice(0, 8)}`;
 			const bot: BotConfig = {
 				id: botId,
@@ -129,7 +178,11 @@ export class ImManager {
 			await this.store.upsertBot(bot);
 			void this.startBot(botId);
 			this.ctx.emitChanged();
-			return { status: "confirmed", bot: this.viewOf(bot) };
+			return {
+				status: "confirmed",
+				bot: this.viewOf(bot),
+				toast: { message: "微信机器人已上线", tone: "ok" },
+			};
 		});
 
 		this.ctx.registerRpc("feishu.addBot", async (params) => {
@@ -153,7 +206,11 @@ export class ImManager {
 			await this.store.upsertBot(bot);
 			void this.startBot(botId);
 			this.ctx.emitChanged();
-			return { bot: this.viewOf(bot), bots: this.listViews() };
+			return {
+				bot: this.viewOf(bot),
+				bots: this.listViews(),
+				toast: { message: "飞书机器人已添加", tone: "ok" },
+			};
 		});
 
 		this.ctx.registerRpc("bot.update", async (params) => {
@@ -217,7 +274,12 @@ export class ImManager {
 			if (adapter === undefined) {
 				this.setMeta(botId, { status: "offline", lastCheckedAt: now });
 				this.syncBadge();
-				return { ok: false, detail: "机器人未启动", bots: this.listViews() };
+				return {
+					ok: false,
+					detail: "机器人未启动",
+					bots: this.listViews(),
+					toast: { message: "机器人未启动", tone: "warn" },
+				};
 			}
 			const health = await adapter.checkHealth();
 			this.setMeta(botId, {
@@ -227,7 +289,14 @@ export class ImManager {
 			});
 			this.syncBadge();
 			this.ctx.emitChanged();
-			return { ...health, bots: this.listViews() };
+			return {
+				...health,
+				bots: this.listViews(),
+				toast: {
+					message: health.ok ? "连接正常" : health.detail || "连接异常",
+					tone: health.ok ? "ok" : "err",
+				},
+			};
 		});
 
 		this.ctx.registerRpc("bot.remove", async (params) => {
@@ -245,6 +314,7 @@ export class ImManager {
 				await this.ctx.secrets.delete(feishuSecretKey(botId));
 			}
 			await this.store.removeBot(botId);
+			this.expandedSessionBotIds.delete(botId);
 			this.metas.delete(botId);
 			this.syncBadge();
 			this.ctx.emitChanged();
