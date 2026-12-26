@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

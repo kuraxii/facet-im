@@ -2,6 +2,14 @@
 
 Facet 宿主插件：将 **13 个 IM 渠道**（完整对齐 `dsh-im`）接入 Facet，在聊天软件里直接驱动本地隐藏会话（侧栏不可见）。采用 Facet 声明式原生页面（`mode: "declarative"`），零独立前端代码，100% 融入 Facet 主题与组件体系。
 
+## 安装与分发
+
+本仓库仅保留源码，不提交构建产物 `dist/`。发布版本通过 GitHub Release 分发 `.tar.gz` 产物包：
+
+- **Facet 插件中心直接安装**：粘贴 `https://github.com/kuraxii/facet-im`（或 `github:kuraxii/facet-im`），Facet 会自动拉取最新 Release 的 `facet-im-v*.tar.gz` 并解压激活，支持一键检查更新与原子回滚。
+- **本地开发调试**：执行 `npm install && npm run build` 后，在 Facet 中选择本仓库目录直挂；改完代码重新 `npm run build` 并在详情页点「重新加载」即可热重载。
+- **本地打包 Release 产物**：`npm run pack:release`（输出 `release/facet-im-v<version>.tar.gz`）。
+
 ## 支持渠道
 
 | 渠道 | 接入方式 | 传输协议 |
