@@ -2,7 +2,9 @@
  * Slack Socket Mode 适配器（`apps.connections.open` + `ws` + `chat.postMessage`）。
  */
 import WebSocket from "ws";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { fetchFileFromUrl } from "../file-utils.ts";
+import { fetchImageBlockFromUrl } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 剥离 Slack 文本中的机器人 `@` 提及标记。 */
 export function stripSlackBotMention(text: string, botUserId: string): string {
@@ -79,6 +81,68 @@ export class SlackSocketAdapter implements ImAdapter {
 		if (!res.ok) {
 			throw new Error(res.error || "Slack chat.postMessage 发送失败");
 		}
+	}
+
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		const ticket = await this.callFormApi<{ ok?: boolean; error?: string; upload_url?: string; file_id?: string }>(
+			"files.getUploadURLExternal",
+			this.opts.botToken,
+			{ filename: image.fileName, length: String(image.bytes.byteLength) },
+		);
+		if (!ticket.ok || !ticket.upload_url || !ticket.file_id) {
+			throw new Error(ticket.error || "Slack files.getUploadURLExternal 失败");
+		}
+		const uploadResp = await fetch(ticket.upload_url, {
+			method: "POST",
+			headers: { "content-type": image.mimeType },
+			body: new Uint8Array(image.bytes),
+		});
+		if (!uploadResp.ok) {
+			throw new Error(`Slack 文件上传失败 (HTTP ${String(uploadResp.status)})`);
+		}
+		const threadTs = this.threadTsByChat.get(chatId);
+		const completed = await this.callApi<{ ok?: boolean; error?: string }>(
+			"files.completeUploadExternal",
+			this.opts.botToken,
+			{
+				files: [{ id: ticket.file_id, title: image.fileName }],
+				channel_id: chatId,
+				...(threadTs ? { thread_ts: threadTs } : {}),
+			},
+		);
+		if (!completed.ok) {
+			throw new Error(completed.error || "Slack files.completeUploadExternal 失败");
+		}
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		await this.sendImage(chatId, file);
+	}
+
+	async sendStatusReaction(chatId: string, messageId: string, active: boolean): Promise<void> {
+		await this.callApi(active ? "reactions.add" : "reactions.remove", this.opts.botToken, {
+			channel: chatId,
+			timestamp: messageId,
+			name: "hourglass_flowing_sand",
+		}).catch(() => undefined);
+	}
+
+	async sendEditableText(chatId: string, text: string): Promise<string | undefined> {
+		const threadTs = this.threadTsByChat.get(chatId);
+		const res = await this.callApi<{ ok?: boolean; ts?: string }>("chat.postMessage", this.opts.botToken, {
+			channel: chatId,
+			text,
+			...(threadTs ? { thread_ts: threadTs } : {}),
+		});
+		return res.ok ? res.ts : undefined;
+	}
+
+	async editText(chatId: string, messageId: string, text: string): Promise<void> {
+		await this.callApi("chat.update", this.opts.botToken, {
+			channel: chatId,
+			ts: messageId,
+			text,
+		}).catch(() => undefined);
 	}
 
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {
@@ -159,6 +223,12 @@ export class SlackSocketAdapter implements ImAdapter {
 					text?: string;
 					ts?: string;
 					thread_ts?: string;
+					files?: Array<{
+						name?: string;
+						mimetype?: string;
+						url_private_download?: string;
+						url_private?: string;
+					}>;
 				};
 			};
 		};
@@ -180,28 +250,96 @@ export class SlackSocketAdapter implements ImAdapter {
 		}
 		if (frame.type !== "events_api") return;
 		const event = frame.payload?.event;
-		if (!event || event.bot_id || event.subtype || event.user === this.botUserId) return;
+		if (!event || event.bot_id || event.user === this.botUserId) return;
+		if (event.subtype && event.subtype !== "file_share") return;
 		const isDirect = event.type === "message" && event.channel_type === "im";
 		const isMention = event.type === "app_mention";
 		if (!isDirect && !isMention) return;
 		const chatId = event.channel ?? "";
 		const text = stripSlackBotMention(event.text ?? "", this.botUserId);
-		if (!chatId || !text) return;
+		const imageFiles = (event.files ?? []).filter((f) => {
+			const url = f.url_private_download ?? f.url_private;
+			return Boolean(url) && Boolean(f.mimetype?.startsWith("image/"));
+		});
+		const otherFiles = (event.files ?? []).filter((f) => {
+			const url = f.url_private_download ?? f.url_private;
+			return Boolean(url) && !imageFiles.includes(f);
+		});
+		if (!chatId || (!text && imageFiles.length === 0 && otherFiles.length === 0)) return;
 		if (event.thread_ts) {
 			this.threadTsByChat.set(chatId, event.thread_ts);
 		} else {
 			this.threadTsByChat.delete(chatId);
 		}
-		const inbound: InboundMessage = {
-			botId: this.opts.botId,
-			channel: "slack",
-			chatId,
-			senderId: event.user ?? chatId,
-			messageId: event.ts ?? String(Date.now()),
-			text,
-			timestamp: Date.now(),
-		};
-		void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
+		void (async () => {
+			let images: ImageBlock[] | undefined;
+			let imageError: string | undefined;
+			if (imageFiles.length > 0) {
+				try {
+					const loaded: ImageBlock[] = [];
+					for (const [idx, file] of imageFiles.entries()) {
+						const url = (file.url_private_download ?? file.url_private) as string;
+						loaded.push(
+							await fetchImageBlockFromUrl(url, {
+								headers: { authorization: `Bearer ${this.opts.botToken}` },
+								name: file.name || `slack-image-${idx + 1}.png`,
+								fallbackMimeType: file.mimetype,
+							}),
+						);
+					}
+					if (loaded.length > 0) images = loaded;
+				} catch (error) {
+					imageError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			let files: InboundFile[] | undefined;
+			let fileError: string | undefined;
+			if (otherFiles.length > 0) {
+				try {
+					const loaded: InboundFile[] = [];
+					for (const [idx, file] of otherFiles.entries()) {
+						const url = (file.url_private_download ?? file.url_private) as string;
+						loaded.push(
+							await fetchFileFromUrl(url, {
+								headers: { authorization: `Bearer ${this.opts.botToken}` },
+								name: file.name || `slack-file-${idx + 1}.bin`,
+								fallbackMimeType: file.mimetype,
+							}),
+						);
+					}
+					if (loaded.length > 0) files = loaded;
+				} catch (error) {
+					fileError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			const inbound: InboundMessage = {
+				botId: this.opts.botId,
+				channel: "slack",
+				chatId,
+				senderId: event.user ?? chatId,
+				messageId: event.ts ?? String(Date.now()),
+				text,
+				...(images === undefined ? {} : { images }),
+				...(imageError === undefined ? {} : { imageError }),
+				...(files === undefined ? {} : { files }),
+				...(fileError === undefined ? {} : { fileError }),
+				timestamp: Date.now(),
+			};
+			await this.opts.onMessage(inbound);
+		})().catch(() => undefined);
+	}
+
+	private async callFormApi<T>(method: string, token: string, fields: Record<string, string>): Promise<T> {
+		const params = new URLSearchParams(fields);
+		const response = await fetch(`${SLACK_API_BASE}/${method}`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: params.toString(),
+		});
+		return (await response.json()) as T;
 	}
 
 	private async callApi<T>(method: string, token: string, body?: Record<string, unknown>): Promise<T> {

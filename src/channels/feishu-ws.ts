@@ -4,7 +4,9 @@
  * 使用 `WSClient` 建立主动出站长连接，无需公网域名或 Webhook 反向代理。
  */
 import * as Lark from "@larksuiteoapi/node-sdk";
-import type { ImAdapter, InboundMessage } from "../types.ts";
+import { sanitizeFileName } from "../file-utils.ts";
+import { bufferToImageBlock } from "../image-utils.ts";
+import type { ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 去重窗口上限：防止网络重传导致重复执行。 */
 const DEDUPE_MAX_SIZE = 500;
@@ -52,6 +54,78 @@ function parseFeishuText(messageType: string | undefined, rawContent: string | u
 	return "";
 }
 
+/** 从飞书 `content` JSON 中提取图片 `image_key` 列表（支持 `image` 与 `post` 富文本中的 `img` 节点）。 */
+function parseFeishuImageKeys(messageType: string | undefined, rawContent: string | undefined): string[] {
+	if (!rawContent) {
+		return [];
+	}
+	try {
+		const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+		if (messageType === "image" && typeof parsed.image_key === "string" && parsed.image_key.trim().length > 0) {
+			return [parsed.image_key.trim()];
+		}
+		if (messageType === "post" && Array.isArray(parsed.content)) {
+			const keys: string[] = [];
+			for (const row of parsed.content) {
+				if (!Array.isArray(row)) continue;
+				for (const node of row) {
+					if (typeof node === "object" && node !== null && (node as { tag?: unknown }).tag === "img") {
+						const key = (node as { image_key?: unknown }).image_key;
+						if (typeof key === "string" && key.trim().length > 0) {
+							keys.push(key.trim());
+						}
+					}
+				}
+			}
+			return keys;
+		}
+	} catch {
+		return [];
+	}
+	return [];
+}
+
+/** 从飞书 `file` 消息中提取 `file_key` 与文件名。 */
+function parseFeishuFileRef(
+	messageType: string | undefined,
+	rawContent: string | undefined,
+): { fileKey: string; fileName: string } | undefined {
+	if (messageType !== "file" || !rawContent) return undefined;
+	try {
+		const parsed = JSON.parse(rawContent) as { file_key?: unknown; file_name?: unknown };
+		if (typeof parsed.file_key === "string" && parsed.file_key.trim().length > 0) {
+			return {
+				fileKey: parsed.file_key.trim(),
+				fileName: typeof parsed.file_name === "string" ? sanitizeFileName(parsed.file_name) : "feishu-file.bin",
+			};
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+/** 读取飞书 SDK `messageResource.get` 返回流为 Buffer。 */
+async function readFeishuResourceBytes(resource: unknown): Promise<Buffer> {
+	if (Buffer.isBuffer(resource)) return resource;
+	if (resource instanceof Uint8Array) return Buffer.from(resource);
+	const handle = resource as {
+		getReadableStream?: () => NodeJS.ReadableStream;
+		data?: unknown;
+	};
+	const stream =
+		typeof handle?.getReadableStream === "function"
+			? handle.getReadableStream()
+			: (handle?.data as AsyncIterable<Uint8Array | Buffer> | undefined);
+	if (stream && Symbol.asyncIterator in stream) {
+		const chunks: Buffer[] = [];
+		for await (const chunk of stream as AsyncIterable<Uint8Array | Buffer>) {
+			chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+		}
+		return Buffer.concat(chunks);
+	}
+	throw new Error("无法读取飞书图片资源流");
+}
 /** 飞书适配器参数。 */
 export interface FeishuWsAdapterOptions {
 	/** 机器人唯一 ID */
@@ -112,7 +186,47 @@ export class FeishuWsAdapter implements ImAdapter {
 						return;
 					}
 					const text = parseFeishuText(message.message_type, message.content);
-					if (text.length === 0) {
+					const imageKeys = parseFeishuImageKeys(message.message_type, message.content);
+					const fileRef = parseFeishuFileRef(message.message_type, message.content);
+					let images: ImageBlock[] | undefined;
+					let imageError: string | undefined;
+					if (imageKeys.length > 0) {
+						try {
+							const loaded: ImageBlock[] = [];
+							for (const [idx, key] of imageKeys.entries()) {
+								const resource = await this.client.im.v1.messageResource.get({
+									path: { message_id: message.message_id, file_key: key },
+									params: { type: "image" },
+								});
+								const bytes = await readFeishuResourceBytes(resource);
+								loaded.push(bufferToImageBlock(bytes, { name: `feishu-image-${idx + 1}.png` }));
+							}
+							if (loaded.length > 0) images = loaded;
+						} catch (error) {
+							imageError = error instanceof Error ? error.message : String(error);
+						}
+					}
+					let files: InboundFile[] | undefined;
+					let fileError: string | undefined;
+					if (fileRef !== undefined) {
+						try {
+							const resource = await this.client.im.v1.messageResource.get({
+								path: { message_id: message.message_id, file_key: fileRef.fileKey },
+								params: { type: "file" },
+							});
+							const bytes = await readFeishuResourceBytes(resource);
+							files = [{ name: fileRef.fileName, bytes }];
+						} catch (error) {
+							fileError = error instanceof Error ? error.message : String(error);
+						}
+					}
+					if (
+						text.length === 0 &&
+						(images === undefined || images.length === 0) &&
+						imageError === undefined &&
+						(files === undefined || files.length === 0) &&
+						fileError === undefined
+					) {
 						return;
 					}
 					const senderId =
@@ -124,6 +238,10 @@ export class FeishuWsAdapter implements ImAdapter {
 						senderId,
 						messageId: message.message_id,
 						text,
+						...(images === undefined ? {} : { images }),
+						...(imageError === undefined ? {} : { imageError }),
+						...(files === undefined ? {} : { files }),
+						...(fileError === undefined ? {} : { fileError }),
 						timestamp: Number(message.create_time) || Date.now(),
 					});
 				},
@@ -160,6 +278,93 @@ export class FeishuWsAdapter implements ImAdapter {
 		await this.client.im.v1.message.create({
 			params: { receive_id_type: "chat_id" },
 			data: { receive_id: chatId, content, msg_type: "text" },
+		});
+	}
+
+	async sendImage(
+		chatId: string,
+		image: OutboundImage,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<void> {
+		const uploaded = (await this.client.im.v1.image.create({
+			data: { image_type: "message", image: image.bytes },
+		})) as { image_key?: string; data?: { image_key?: string } } | undefined;
+		const imageKey = uploaded?.image_key ?? uploaded?.data?.image_key;
+		if (!imageKey) {
+			throw new Error("飞书图片上传未返回 image_key");
+		}
+		const content = JSON.stringify({ image_key: imageKey });
+		if (options?.replyTo) {
+			await this.client.im.v1.message.reply({
+				path: { message_id: options.replyTo },
+				data: { content, msg_type: "image" },
+			});
+			return;
+		}
+		await this.client.im.v1.message.create({
+			params: { receive_id_type: "chat_id" },
+			data: { receive_id: chatId, content, msg_type: "image" },
+		});
+	}
+
+	async sendFile(
+		chatId: string,
+		file: OutboundFile,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<void> {
+		const uploaded = (await this.client.im.v1.file.create({
+			data: { file_type: "stream", file_name: file.fileName, file: file.bytes },
+		})) as { file_key?: string; data?: { file_key?: string } } | undefined;
+		const fileKey = uploaded?.file_key ?? uploaded?.data?.file_key;
+		if (!fileKey) {
+			throw new Error("飞书文件上传未返回 file_key");
+		}
+		const content = JSON.stringify({ file_key: fileKey });
+		if (options?.replyTo) {
+			await this.client.im.v1.message.reply({
+				path: { message_id: options.replyTo },
+				data: { content, msg_type: "file" },
+			});
+			return;
+		}
+		await this.client.im.v1.message.create({
+			params: { receive_id_type: "chat_id" },
+			data: { receive_id: chatId, content, msg_type: "file" },
+		});
+	}
+
+	async sendStatusReaction(_chatId: string, messageId: string, active: boolean): Promise<void> {
+		if (!active) return;
+		await this.client.im.v1.messageReaction
+			.create({
+				path: { message_id: messageId },
+				data: { reaction_type: { emoji_type: "OnIt" } },
+			})
+			.catch(() => undefined);
+	}
+
+	async sendEditableText(
+		chatId: string,
+		text: string,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<string | undefined> {
+		const content = JSON.stringify({ text });
+		const res = options?.replyTo
+			? ((await this.client.im.v1.message.reply({
+					path: { message_id: options.replyTo },
+					data: { content, msg_type: "text" },
+				})) as { data?: { message_id?: string } } | undefined)
+			: ((await this.client.im.v1.message.create({
+					params: { receive_id_type: "chat_id" },
+					data: { receive_id: chatId, content, msg_type: "text" },
+				})) as { data?: { message_id?: string } } | undefined);
+		return res?.data?.message_id;
+	}
+
+	async editText(_chatId: string, messageId: string, text: string): Promise<void> {
+		await this.client.im.v1.message.update({
+			path: { message_id: messageId },
+			data: { content: JSON.stringify({ text }), msg_type: "text" },
 		});
 	}
 

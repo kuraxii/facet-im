@@ -5,7 +5,9 @@
  * `message` 事件；按 `chatId` 缓存最近入站帧以便优先调用 `replyStream` 回发。
  */
 import { generateReqId, WSAuthFailureError, WSClient, WSReconnectExhaustedError } from "@wecom/aibot-node-sdk";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { sanitizeFileName } from "../file-utils.ts";
+import { bufferToImageBlock } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 企微智能机器人适配器初始化选项。 */
 export interface WecomWsAdapterOptions {
@@ -128,6 +130,46 @@ export class WecomWsAdapter implements ImAdapter {
 		await client.sendMessage(chatId, { msgtype: "markdown", markdown: { content: text } });
 	}
 
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		const client = this.client as
+			| (WSClient & {
+					uploadMedia?: (buf: Buffer, opts: { type: string; filename: string }) => Promise<{ media_id?: string }>;
+					sendMediaMessage?: (target: string, type: string, mediaId: string) => Promise<unknown>;
+			  })
+			| undefined;
+		if (client === undefined || !this.authenticated) {
+			throw new Error("企业微信智能机器人未连接");
+		}
+		if (typeof client.uploadMedia !== "function" || typeof client.sendMediaMessage !== "function") {
+			throw new Error("当前企业微信 SDK 不支持图片发送");
+		}
+		const uploaded = await client.uploadMedia(image.bytes, { type: "image", filename: image.fileName });
+		if (!uploaded?.media_id) {
+			throw new Error("企业微信图片上传未返回 media_id");
+		}
+		await client.sendMediaMessage(chatId, "image", uploaded.media_id);
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		const client = this.client as
+			| (WSClient & {
+					uploadMedia?: (buf: Buffer, opts: { type: string; filename: string }) => Promise<{ media_id?: string }>;
+					sendMediaMessage?: (target: string, type: string, mediaId: string) => Promise<unknown>;
+			  })
+			| undefined;
+		if (client === undefined || !this.authenticated) {
+			throw new Error("企业微信智能机器人未连接");
+		}
+		if (typeof client.uploadMedia !== "function" || typeof client.sendMediaMessage !== "function") {
+			throw new Error("当前企业微信 SDK 不支持文件发送");
+		}
+		const uploaded = await client.uploadMedia(file.bytes, { type: "file", filename: file.fileName });
+		if (!uploaded?.media_id) {
+			throw new Error("企业微信文件上传未返回 media_id");
+		}
+		await client.sendMediaMessage(chatId, "file", uploaded.media_id);
+	}
+
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {
 		if (this.client === undefined || !this.authenticated) {
 			return { ok: false, detail: "企业微信 WebSocket 未认证" };
@@ -145,26 +187,97 @@ export class WecomWsAdapter implements ImAdapter {
 				from?: { userid?: string };
 				msgtype?: string;
 				text?: { content?: string };
+				image?: { url?: string; aeskey?: string };
+				file?: { url?: string; aeskey?: string; name?: string };
+				mixed?: {
+					msg_item?: Array<{
+						msgtype?: string;
+						text?: { content?: string };
+						image?: { url?: string; aeskey?: string };
+					}>;
+				};
 				create_time?: number;
 			};
 		};
 		const body = record?.body;
 		if (body === undefined) return;
-		const rawText = body.text?.content?.trim() ?? "";
-		if (!rawText) return;
+		const textParts: string[] = [];
+		const imageRefs: Array<{ url: string; aeskey?: string }> = [];
+		if (typeof body.text?.content === "string" && body.text.content.trim().length > 0) {
+			textParts.push(body.text.content.trim());
+		}
+		if (typeof body.image?.url === "string" && body.image.url.trim().length > 0) {
+			imageRefs.push({ url: body.image.url.trim(), aeskey: body.image.aeskey });
+		}
+		if (Array.isArray(body.mixed?.msg_item)) {
+			for (const item of body.mixed.msg_item) {
+				if (item.msgtype === "text" && typeof item.text?.content === "string" && item.text.content.trim().length > 0) {
+					textParts.push(item.text.content.trim());
+				} else if (item.msgtype === "image" && typeof item.image?.url === "string" && item.image.url.trim().length > 0) {
+					imageRefs.push({ url: item.image.url.trim(), aeskey: item.image.aeskey });
+				}
+			}
+		}
+		const rawText = textParts.join("\n").trim();
+		const fileRef =
+			typeof body.file?.url === "string" && body.file.url.trim().length > 0
+				? { url: body.file.url.trim(), aeskey: body.file.aeskey, name: body.file.name }
+				: undefined;
+		if (!rawText && imageRefs.length === 0 && !fileRef) return;
 		const senderId = body.from?.userid?.trim() ?? "";
 		const chatId = body.chattype === "group" ? body.chatid?.trim() || senderId : senderId || body.chatid?.trim() || "";
 		if (!chatId) return;
 		this.lastFrames.set(chatId, frame);
-		const inbound: InboundMessage = {
-			botId: this.opts.botId,
-			channel: "wecom",
-			chatId,
-			senderId: senderId || chatId,
-			messageId: body.msgid || record.headers?.req_id || String(Date.now()),
-			text: rawText,
-			timestamp: typeof body.create_time === "number" ? body.create_time * 1000 : Date.now(),
-		};
-		void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
+		const client = this.client as
+			| (WSClient & { downloadFile?: (url: string, aeskey?: string) => Promise<{ buffer: Buffer; filename?: string }> })
+			| undefined;
+		void (async () => {
+			let images: ImageBlock[] | undefined;
+			let imageError: string | undefined;
+			if (imageRefs.length > 0) {
+				try {
+					if (typeof client?.downloadFile !== "function") {
+						throw new Error("当前企业微信 SDK 不支持图片下载");
+					}
+					const loaded: ImageBlock[] = [];
+					for (const [idx, ref] of imageRefs.entries()) {
+						const downloaded = await client.downloadFile(ref.url, ref.aeskey);
+						loaded.push(
+							bufferToImageBlock(downloaded.buffer, { name: downloaded.filename || `wecom-image-${idx + 1}.png` }),
+						);
+					}
+					if (loaded.length > 0) images = loaded;
+				} catch (error) {
+					imageError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			let files: InboundFile[] | undefined;
+			let fileError: string | undefined;
+			if (fileRef !== undefined) {
+				try {
+					if (typeof client?.downloadFile !== "function") {
+						throw new Error("当前企业微信 SDK 不支持文件下载");
+					}
+					const downloaded = await client.downloadFile(fileRef.url, fileRef.aeskey);
+					files = [{ name: sanitizeFileName(fileRef.name || downloaded.filename || "wecom-file.bin"), bytes: downloaded.buffer }];
+				} catch (error) {
+					fileError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			const inbound: InboundMessage = {
+				botId: this.opts.botId,
+				channel: "wecom",
+				chatId,
+				senderId: senderId || chatId,
+				messageId: body.msgid || record.headers?.req_id || String(Date.now()),
+				text: rawText,
+				...(images === undefined ? {} : { images }),
+				...(imageError === undefined ? {} : { imageError }),
+				...(files === undefined ? {} : { files }),
+				...(fileError === undefined ? {} : { fileError }),
+				timestamp: typeof body.create_time === "number" ? body.create_time * 1000 : Date.now(),
+			};
+			await this.opts.onMessage(inbound);
+		})().catch(() => undefined);
 	}
 }

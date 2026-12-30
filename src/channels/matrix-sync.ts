@@ -2,7 +2,9 @@
  * Matrix Client-Server v3 `/sync` 长轮询适配器。
  */
 import { randomUUID } from "node:crypto";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { fetchFileFromUrl } from "../file-utils.ts";
+import { fetchImageBlockFromUrl } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 校验并归一化 Matrix Homeserver 地址。 */
 export function validateMatrixHomeserver(value: string): string | undefined {
@@ -41,7 +43,12 @@ interface MatrixSyncResponse {
 						event_id?: string;
 						sender?: string;
 						origin_server_ts?: number;
-						content?: { msgtype?: string; body?: string };
+						content?: {
+							msgtype?: string;
+							body?: string;
+							url?: string;
+							info?: { mimetype?: string };
+						};
 					}>;
 				};
 			}
@@ -99,6 +106,64 @@ export class MatrixSyncAdapter implements ImAdapter {
 		);
 	}
 
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		const uploadResp = await fetch(
+			`${this.baseUrl}/_matrix/media/v3/upload?filename=${encodeURIComponent(image.fileName)}`,
+			{
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${this.opts.accessToken}`,
+					"content-type": image.mimeType,
+				},
+				body: new Uint8Array(image.bytes),
+			},
+		);
+		const uploadData = (await uploadResp.json().catch(() => ({}))) as { content_uri?: string; error?: string };
+		if (!uploadResp.ok || !uploadData.content_uri) {
+			throw new Error(uploadData.error || `Matrix 媒体上传失败 (HTTP ${String(uploadResp.status)})`);
+		}
+		const txnId = randomUUID();
+		await this.callApi(
+			"PUT",
+			`/_matrix/client/v3/rooms/${encodeURIComponent(chatId)}/send/m.room.message/${encodeURIComponent(txnId)}`,
+			{
+				msgtype: "m.image",
+				body: image.fileName,
+				url: uploadData.content_uri,
+				info: { mimetype: image.mimeType, size: image.bytes.byteLength },
+			},
+		);
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		const uploadResp = await fetch(
+			`${this.baseUrl}/_matrix/media/v3/upload?filename=${encodeURIComponent(file.fileName)}`,
+			{
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${this.opts.accessToken}`,
+					"content-type": file.mimeType,
+				},
+				body: new Uint8Array(file.bytes),
+			},
+		);
+		const uploadData = (await uploadResp.json().catch(() => ({}))) as { content_uri?: string; error?: string };
+		if (!uploadResp.ok || !uploadData.content_uri) {
+			throw new Error(uploadData.error || `Matrix 文件上传失败 (HTTP ${String(uploadResp.status)})`);
+		}
+		const txnId = randomUUID();
+		await this.callApi(
+			"PUT",
+			`/_matrix/client/v3/rooms/${encodeURIComponent(chatId)}/send/m.room.message/${encodeURIComponent(txnId)}`,
+			{
+				msgtype: "m.file",
+				body: file.fileName,
+				url: uploadData.content_uri,
+				info: { mimetype: file.mimeType, size: file.bytes.byteLength },
+			},
+		);
+	}
+
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {
 		try {
 			const whoami = await this.callApi<{ user_id?: string }>("GET", "/_matrix/client/v3/account/whoami");
@@ -129,16 +194,44 @@ export class MatrixSyncAdapter implements ImAdapter {
 					for (const event of room.timeline?.events ?? []) {
 						if (event.type !== "m.room.message") continue;
 						if (event.sender === this.userId) continue;
-						if (event.content?.msgtype !== "m.text") continue;
-						const body = event.content.body?.trim() ?? "";
-						if (!body) continue;
+						const msgtype = event.content?.msgtype;
+						if (msgtype !== "m.text" && msgtype !== "m.image" && msgtype !== "m.file") continue;
+						const body = event.content?.body?.trim() ?? "";
+						if (msgtype === "m.text" && !body) continue;
+						const mxcUrl = msgtype === "m.image" || msgtype === "m.file" ? event.content?.url?.trim() : undefined;
+						if ((msgtype === "m.image" || msgtype === "m.file") && !mxcUrl) continue;
+						let images: ImageBlock[] | undefined;
+						let imageError: string | undefined;
+						let files: InboundFile[] | undefined;
+						let fileError: string | undefined;
+						if (msgtype === "m.image" && mxcUrl) {
+							try {
+								images = [
+									await this.downloadMatrixImage(mxcUrl, body || "matrix-image.png", event.content?.info?.mimetype),
+								];
+							} catch (error) {
+								imageError = error instanceof Error ? error.message : String(error);
+							}
+						} else if (msgtype === "m.file" && mxcUrl) {
+							try {
+								files = [
+									await this.downloadMatrixFile(mxcUrl, body || "matrix-file.bin", event.content?.info?.mimetype),
+								];
+							} catch (error) {
+								fileError = error instanceof Error ? error.message : String(error);
+							}
+						}
 						const inbound: InboundMessage = {
 							botId: this.opts.botId,
 							channel: "matrix",
 							chatId: roomId,
 							senderId: event.sender ?? roomId,
 							messageId: event.event_id ?? randomUUID(),
-							text: body,
+							text: msgtype === "m.text" ? body : "",
+							...(images === undefined ? {} : { images }),
+							...(imageError === undefined ? {} : { imageError }),
+							...(files === undefined ? {} : { files }),
+							...(fileError === undefined ? {} : { fileError }),
 							timestamp: event.origin_server_ts ?? Date.now(),
 						};
 						void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
@@ -150,6 +243,57 @@ export class MatrixSyncAdapter implements ImAdapter {
 				await new Promise((resolve) => setTimeout(resolve, backoffMs));
 				backoffMs = Math.min(backoffMs * 2, 30_000);
 			}
+		}
+	}
+
+	private async downloadMatrixImage(
+		mxcUrl: string,
+		fileName: string,
+		fallbackMimeType?: string,
+	): Promise<ImageBlock> {
+		const match = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxcUrl);
+		if (!match?.[1] || !match[2]) {
+			throw new Error("无效的 Matrix mxc:// 媒体地址");
+		}
+		const serverName = encodeURIComponent(match[1]);
+		const mediaId = encodeURIComponent(match[2]);
+		const headers = { authorization: `Bearer ${this.opts.accessToken}` };
+		// 优先尝试 Matrix v1.11 鉴权下载端点，失败后回退 legacy v3 端点
+		try {
+			return await fetchImageBlockFromUrl(
+				`${this.baseUrl}/_matrix/client/v1/media/download/${serverName}/${mediaId}`,
+				{ headers, name: fileName, fallbackMimeType },
+			);
+		} catch {
+			return await fetchImageBlockFromUrl(
+				`${this.baseUrl}/_matrix/media/v3/download/${serverName}/${mediaId}`,
+				{ headers, name: fileName, fallbackMimeType },
+			);
+		}
+	}
+
+	private async downloadMatrixFile(
+		mxcUrl: string,
+		fileName: string,
+		fallbackMimeType?: string,
+	): Promise<InboundFile> {
+		const match = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxcUrl);
+		if (!match?.[1] || !match[2]) {
+			throw new Error("无效的 Matrix mxc:// 媒体地址");
+		}
+		const serverName = encodeURIComponent(match[1]);
+		const mediaId = encodeURIComponent(match[2]);
+		const headers = { authorization: `Bearer ${this.opts.accessToken}` };
+		try {
+			return await fetchFileFromUrl(
+				`${this.baseUrl}/_matrix/client/v1/media/download/${serverName}/${mediaId}`,
+				{ headers, name: fileName, fallbackMimeType },
+			);
+		} catch {
+			return await fetchFileFromUrl(
+				`${this.baseUrl}/_matrix/media/v3/download/${serverName}/${mediaId}`,
+				{ headers, name: fileName, fallbackMimeType },
+			);
 		}
 	}
 

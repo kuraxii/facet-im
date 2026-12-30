@@ -2,6 +2,7 @@
  * 新接入渠道的协议纯函数单测：WeCom-App、Slack、Telegram、Discord、Matrix、iMessage、Email。
  */
 import { describe, expect, it } from "vitest";
+import { bufferToImageBlock, detectImageMimeType, extractLocalImagePaths } from "../image-utils.ts";
 import { stripDiscordBotMention } from "./discord-gateway.ts";
 import { resolveEmailThreadKey, stripQuotedEmailHistory } from "./email-imap-smtp.ts";
 import { decodeAttributedBodyText, IMESSAGE_BOT_REPLY_PREFIX, normalizeIMessageRow } from "./imessage-macos.ts";
@@ -31,6 +32,42 @@ describe("wecom-app protocol helpers", () => {
 		).toMatchObject({ chatId: "lisi", text: "hi" });
 		const chunks = splitUtf8ByBytes("你好世界", 6);
 		expect(chunks).toEqual(["你好", "世界"]);
+	});
+
+	it("支持解析企微自建应用图片回调消息（XML 与 JSON）", () => {
+		const imgXml = `<xml><MsgType><![CDATA[image]]></MsgType><FromUserName><![CDATA[zhangsan]]></FromUserName><MediaId><![CDATA[MEDIA_123]]></MediaId><PicUrl><![CDATA[https://example.com/a.jpg]]></PicUrl><MsgId>456</MsgId></xml>`;
+		expect(parseWecomAppPlainMessage(imgXml)).toMatchObject({
+			msgId: "456",
+			chatId: "zhangsan",
+			text: "",
+			imageMediaId: "MEDIA_123",
+			imageUrl: "https://example.com/a.jpg",
+		});
+		expect(
+			parseWecomAppPlainMessage(
+				JSON.stringify({ msgtype: "image", from: { userid: "lisi" }, image: { media_id: "M_2" } }),
+			),
+		).toMatchObject({ chatId: "lisi", text: "", imageMediaId: "M_2" });
+	});
+});
+
+describe("image-utils", () => {
+	it("识别常见图片魔数、校验转换并提取本地 Markdown 图片路径", () => {
+		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+		const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+		expect(detectImageMimeType(png)).toBe("image/png");
+		expect(detectImageMimeType(jpg)).toBe("image/jpeg");
+		expect(bufferToImageBlock(png, { name: "a.png" })).toEqual({
+			type: "image",
+			data: png.toString("base64"),
+			mimeType: "image/png",
+			name: "a.png",
+		});
+		expect(
+			extractLocalImagePaths(
+				"![a](/tmp/a.png) ![b](file:///tmp/b.jpg) ![web](https://example.com/c.png) ![rel](./sub/d.webp)",
+			),
+		).toEqual(["/tmp/a.png", "/tmp/b.jpg", "./sub/d.webp"]);
 	});
 });
 

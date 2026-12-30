@@ -2,7 +2,9 @@
  * Discord Gateway WebSocket 适配器（`OP 10 Hello` / `OP 1 Heartbeat` / `OP 2 Identify` / REST send）。
  */
 import WebSocket from "ws";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { fetchFileFromUrl } from "../file-utils.ts";
+import { fetchImageBlockFromUrl } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 const DISCORD_API_BASE = "https://discord.com/api/v10";
 // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
@@ -70,6 +72,58 @@ export class DiscordGatewayAdapter implements ImAdapter {
 			method: "POST",
 			body: JSON.stringify(body),
 		});
+	}
+
+	async sendImage(chatId: string, image: OutboundImage, options?: { replyTo?: string }): Promise<void> {
+		const form = new FormData();
+		const payload: Record<string, unknown> = {
+			attachments: [{ id: 0, filename: image.fileName }],
+		};
+		if (options?.replyTo) {
+			payload.message_reference = { message_id: options.replyTo, fail_if_not_exists: false };
+		}
+		form.append("payload_json", JSON.stringify(payload));
+		form.append("files[0]", new Blob([new Uint8Array(image.bytes)], { type: image.mimeType }), image.fileName);
+		const response = await fetch(`${DISCORD_API_BASE}/channels/${encodeURIComponent(chatId)}/messages`, {
+			method: "POST",
+			headers: { authorization: `Bot ${this.opts.botToken}` },
+			body: form,
+		});
+		if (!response.ok) {
+			const data = (await response.json().catch(() => ({}))) as { message?: string };
+			throw new Error(data.message || `Discord 图片发送失败 (${String(response.status)})`);
+		}
+	}
+
+	async sendFile(chatId: string, file: OutboundFile, options?: { replyTo?: string }): Promise<void> {
+		await this.sendImage(chatId, file, options);
+	}
+
+	async sendTyping(chatId: string, active: boolean): Promise<void> {
+		if (!active) return;
+		await fetch(`${DISCORD_API_BASE}/channels/${encodeURIComponent(chatId)}/typing`, {
+			method: "POST",
+			headers: { authorization: `Bot ${this.opts.botToken}` },
+		}).catch(() => undefined);
+	}
+
+	async sendEditableText(chatId: string, text: string, options?: { replyTo?: string }): Promise<string | undefined> {
+		const body: Record<string, unknown> = { content: text };
+		if (options?.replyTo) {
+			body.message_reference = { message_id: options.replyTo, fail_if_not_exists: false };
+		}
+		const res = await this.callApi<{ id?: string }>(`/channels/${encodeURIComponent(chatId)}/messages`, {
+			method: "POST",
+			body: JSON.stringify(body),
+		});
+		return res.id;
+	}
+
+	async editText(chatId: string, messageId: string, text: string): Promise<void> {
+		await this.callApi(
+			`/channels/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+			{ method: "PATCH", body: JSON.stringify({ content: text }) },
+		).catch(() => undefined);
 	}
 
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {
@@ -217,17 +271,73 @@ export class DiscordGatewayAdapter implements ImAdapter {
 			data.mentions.some((m) => (m as { id?: string })?.id === this.selfId);
 		if (isGuild && !mentioned) return;
 		const text = isGuild ? stripDiscordBotMention(rawContent, this.selfId) : rawContent.trim();
-		if (!channelId || !text) return;
-		const inbound: InboundMessage = {
-			botId: this.opts.botId,
-			channel: "discord",
-			chatId: channelId,
-			senderId: author.id ?? channelId,
-			messageId: typeof data.id === "string" ? data.id : String(Date.now()),
-			text,
-			timestamp: Date.now(),
-		};
-		void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
+		const refMsg = data.referenced_message as { content?: unknown } | undefined;
+		const replyQuote = typeof refMsg?.content === "string" && refMsg.content.trim().length > 0 ? refMsg.content.trim() : undefined;
+		const attachments = Array.isArray(data.attachments)
+			? (data.attachments as Array<{ url?: string; content_type?: string; filename?: string }>)
+			: [];
+		const imageAttachments = attachments.filter((att) => {
+			if (!att?.url) return false;
+			return (
+				Boolean(att.content_type?.toLowerCase().startsWith("image/")) ||
+				/\.(png|jpe?g|gif|webp)(\?|$)/i.test(att.filename ?? att.url)
+			);
+		});
+		const fileAttachments = attachments.filter((att) => Boolean(att?.url) && !imageAttachments.includes(att));
+		if (!channelId || (!text && imageAttachments.length === 0 && fileAttachments.length === 0)) return;
+		void (async () => {
+			let images: ImageBlock[] | undefined;
+			let imageError: string | undefined;
+			if (imageAttachments.length > 0) {
+				try {
+					const loaded: ImageBlock[] = [];
+					for (const [idx, att] of imageAttachments.entries()) {
+						loaded.push(
+							await fetchImageBlockFromUrl(att.url as string, {
+								name: att.filename || `discord-image-${idx + 1}.png`,
+								fallbackMimeType: att.content_type,
+							}),
+						);
+					}
+					if (loaded.length > 0) images = loaded;
+				} catch (error) {
+					imageError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			let files: InboundFile[] | undefined;
+			let fileError: string | undefined;
+			if (fileAttachments.length > 0) {
+				try {
+					const loaded: InboundFile[] = [];
+					for (const [idx, att] of fileAttachments.entries()) {
+						loaded.push(
+							await fetchFileFromUrl(att.url as string, {
+								name: att.filename || `discord-file-${idx + 1}.bin`,
+								fallbackMimeType: att.content_type,
+							}),
+						);
+					}
+					if (loaded.length > 0) files = loaded;
+				} catch (error) {
+					fileError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			const inbound: InboundMessage = {
+				botId: this.opts.botId,
+				channel: "discord",
+				chatId: channelId,
+				senderId: author.id ?? channelId,
+				messageId: typeof data.id === "string" ? data.id : String(Date.now()),
+				text,
+				...(images === undefined ? {} : { images }),
+				...(imageError === undefined ? {} : { imageError }),
+				...(files === undefined ? {} : { files }),
+				...(fileError === undefined ? {} : { fileError }),
+				...(replyQuote === undefined ? {} : { replyQuote }),
+				timestamp: Date.now(),
+			};
+			await this.opts.onMessage(inbound);
+		})().catch(() => undefined);
 	}
 
 	private async callApi<T>(path: string, init?: RequestInit): Promise<T> {

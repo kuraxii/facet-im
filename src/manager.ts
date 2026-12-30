@@ -5,11 +5,14 @@
  * 供 Facet 声明式原生页面消费的 `ui.render` / `channel.addBot` / `bot.*` RPC。
  */
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { basename } from "node:path";
 import { ImBridge } from "./bridge.ts";
 import { botSecretKey, deleteBotSecrets, getChannelSpec } from "./channels/catalog.ts";
 import { createAdapterForBot } from "./channels/factory.ts";
 import { DEFAULT_WEIXIN_BASE_URL, pollWeixinQrStatus, startWeixinQrLogin } from "./channels/weixin-ilink.ts";
 import { removeWhatsappAuthDir, startWhatsAppQrSession } from "./channels/whatsapp-baileys.ts";
+import { detectImageMimeType } from "./image-utils.ts";
 import { ImStateStore } from "./store.ts";
 import type {
 	BotChannel,
@@ -193,6 +196,7 @@ export class ImManager {
 				enabled: true,
 				accountLabel: result.ilinkBotId,
 				baseUrl: result.baseUrl,
+				...(result.ownerUserId === undefined ? {} : { ownerUserId: result.ownerUserId }),
 				createdAt: Date.now(),
 			};
 			await this.ctx.secrets.set(botSecretKey("weixin", botId, "token"), result.botToken);
@@ -287,12 +291,73 @@ export class ImManager {
 			} else if (typeof input.thinkingLevel === "string") {
 				patch.thinkingLevel = input.thinkingLevel as ThinkingLevel;
 			}
+			if (input.allowSenders === null || input.allowSenders === "") {
+				patch.allowSenders = undefined;
+			} else if (Array.isArray(input.allowSenders)) {
+				const list = input.allowSenders
+					.filter((v): v is string => typeof v === "string")
+					.map((v) => v.trim())
+					.filter((v) => v.length > 0);
+				patch.allowSenders = list.length > 0 ? list : undefined;
+			} else if (typeof input.allowSenders === "string") {
+				const list = input.allowSenders
+					.split(/[,\n]/)
+					.map((v) => v.trim())
+					.filter((v) => v.length > 0);
+				patch.allowSenders = list.length > 0 ? list : undefined;
+			}
 			const updated = await this.store.patchBot(botId, patch);
 			if (updated === undefined) {
 				throw new Error(`Bot not found: ${botId}`);
 			}
 			this.ctx.emitChanged();
 			return { bot: this.viewOf(updated), bots: this.listViews() };
+		});
+
+		// 主动推送 RPC：允许外部/自动化向指定机器人的聊天主动发送文本、图片或文件
+		this.ctx.registerRpc("bot.sendProactive", async (params) => {
+			const input = isRecord(params) ? params : {};
+			const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+			const adapter = this.adapters.get(botId);
+			if (!botId || adapter === undefined) {
+				throw new Error(`机器人未运行或不存在: ${botId}`);
+			}
+			const bindings = this.store.listBindings(botId);
+			const requestedChatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+			const binding = requestedChatId
+				? bindings.find((b) => b.chatId === requestedChatId)
+				: bindings[0];
+			const chatId = requestedChatId || binding?.chatId || "";
+			if (!chatId) {
+				throw new Error("未找到可推送的目标聊天，请先向机器人发送一条消息或显式指定 chatId");
+			}
+			const sendOpts = binding?.contextToken ? { contextToken: binding.contextToken } : undefined;
+			const text = typeof input.text === "string" ? input.text.trim() : "";
+			if (text.length > 0) {
+				await adapter.sendText(chatId, text, sendOpts);
+			}
+			const imagePath = typeof input.imagePath === "string" ? input.imagePath.trim() : "";
+			if (imagePath.length > 0) {
+				if (adapter.sendImage === undefined) {
+					throw new Error("当前渠道不支持主动发送图片");
+				}
+				const bytes = await readFile(imagePath);
+				const mimeType = detectImageMimeType(bytes) ?? "image/png";
+				await adapter.sendImage(chatId, { bytes, mimeType, fileName: basename(imagePath) }, sendOpts);
+			}
+			const filePath = typeof input.filePath === "string" ? input.filePath.trim() : "";
+			if (filePath.length > 0) {
+				if (adapter.sendFile === undefined) {
+					throw new Error("当前渠道不支持主动发送文件");
+				}
+				const bytes = await readFile(filePath);
+				await adapter.sendFile(
+					chatId,
+					{ bytes, mimeType: "application/octet-stream", fileName: basename(filePath) },
+					sendOpts,
+				);
+			}
+			return { ok: true, botId, chatId };
 		});
 
 		this.ctx.registerRpc("bot.toggle", async (params) => {

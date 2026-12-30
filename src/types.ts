@@ -29,6 +29,59 @@ export interface ModelInfo extends ModelRef {
 /** 思考档位。 */
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+/** 图片内容块（与 Facet 协议 `ImageBlock` 对齐）。 */
+export interface ImageBlock {
+	/** 内容块类型 */
+	type: "image";
+	/** base64 编码的图片数据 */
+	data: string;
+	/** 媒体类型，例如 `image/png` */
+	mimeType: string;
+	/** 可选文件名 */
+	name?: string;
+}
+
+/** 待发送给 IM 平台的图片数据。 */
+export interface OutboundImage {
+	/** 原始图片字节 */
+	bytes: Buffer;
+	/** 媒体类型，例如 `image/png` */
+	mimeType: string;
+	/** 文件名 */
+	fileName: string;
+}
+
+/** 入站普通文件附件（非图片，由桥接层落盘到工作区后交给模型读取）。 */
+export interface InboundFile {
+	/** 原始文件名 */
+	name: string;
+	/** 文件原始字节 */
+	bytes: Buffer;
+	/** 可选 MIME 类型 */
+	mimeType?: string;
+}
+
+/** 待发送给 IM 平台的普通文件数据。 */
+export interface OutboundFile {
+	/** 原始文件字节 */
+	bytes: Buffer;
+	/** 媒体类型，缺省 `application/octet-stream` */
+	mimeType: string;
+	/** 文件名 */
+	fileName: string;
+}
+
+/** 宿主会话历史条目最小形状（用于 `/history`）。 */
+export interface SessionHistoryEntry {
+	id?: string;
+	type?: string;
+	message?: {
+		role?: string;
+		content?: unknown;
+		timestamp?: number;
+	};
+}
+
 /** 宿主推送的动作帧（只取桥接关心的结构）。 */
 export interface SessionActionFrame {
 	/** 帧类型 */
@@ -90,7 +143,7 @@ export interface PluginSessionsFacade {
 	sendMessage(
 		sessionId: string,
 		text: string,
-		options?: { streamingBehavior?: "steer" | "followUp" },
+		options?: { images?: ImageBlock[]; streamingBehavior?: "steer" | "followUp" },
 	): Promise<void>;
 	abortSession(sessionId: string): Promise<void>;
 	subscribeSession(
@@ -101,6 +154,8 @@ export interface PluginSessionsFacade {
 	listModels(): Promise<ModelInfo[]>;
 	setModel(sessionId: string, model: ModelRef): Promise<void>;
 	setThinkingLevel(sessionId: string, level: ThinkingLevel): Promise<void>;
+	compactSession?(sessionId: string, customInstructions?: string): Promise<void>;
+	getSessionHistory?(sessionId: string, limit?: number): Promise<SessionHistoryEntry[]>;
 	deleteOwnedSessions(scope?: string): Promise<number>;
 }
 
@@ -163,6 +218,10 @@ export interface BotConfig {
 	model?: ModelRef;
 	/** 默认思考档位 */
 	thinkingLevel?: ThinkingLevel;
+	/** 允许向该机器人发消息的发送者白名单（留空表示不限制） */
+	allowSenders?: string[];
+	/** 微信扫码账号绑定的默认拥有者 ID（存在时默认仅放行该用户，除非另配 `allowSenders`） */
+	ownerUserId?: string;
 	/** 创建时间（epoch ms） */
 	createdAt: number;
 }
@@ -213,6 +272,16 @@ export interface InboundMessage {
 	messageId: string;
 	/** 纯文本正文 */
 	text: string;
+	/** 入站图片附件（已下载并解密为 base64） */
+	images?: ImageBlock[];
+	/** 入站图片下载或解密失败时的提示信息 */
+	imageError?: string;
+	/** 入站普通文件附件（非图片） */
+	files?: InboundFile[];
+	/** 入站文件下载或解密失败时的提示信息 */
+	fileError?: string;
+	/** 用户引用的历史消息摘要（存在时前置拼入模型上下文） */
+	replyQuote?: string;
 	/** 微信 iLink 等平台回传上下文令牌 */
 	contextToken?: string;
 	/** 接收时间戳（epoch ms） */
@@ -227,6 +296,30 @@ export interface ImAdapter {
 	stop(): Promise<void>;
 	/** 发送纯文本回复（已按平台上限分段） */
 	sendText(chatId: string, text: string, options?: { replyTo?: string; contextToken?: string }): Promise<void>;
+	/** 发送图片回复（支持图片发送的渠道实现） */
+	sendImage?(
+		chatId: string,
+		image: OutboundImage,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<void>;
+	/** 发送普通文件回复（支持文件发送的渠道实现） */
+	sendFile?(
+		chatId: string,
+		file: OutboundFile,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<void>;
+	/** 发送或取消「对方正在输入…」状态（支持 typing 的渠道实现） */
+	sendTyping?(chatId: string, active: boolean, options?: { contextToken?: string }): Promise<void>;
+	/** 为入站消息添加/移除处理中表情回应（支持 reaction 的渠道实现） */
+	sendStatusReaction?(chatId: string, messageId: string, active: boolean): Promise<void>;
+	/** 发送一条可原地编辑的流式草稿消息，返回消息 ID */
+	sendEditableText?(
+		chatId: string,
+		text: string,
+		options?: { replyTo?: string; contextToken?: string },
+	): Promise<string | undefined>;
+	/** 原地编辑已发出的流式消息 */
+	editText?(chatId: string, messageId: string, text: string): Promise<void>;
 	/** 检查连接与凭据健康度 */
 	checkHealth(): Promise<{ ok: boolean; detail?: string }>;
 }

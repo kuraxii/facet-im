@@ -8,12 +8,15 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import makeWASocket, {
 	DisconnectReason,
+	downloadMediaMessage,
 	jidNormalizedUser,
 	useMultiFileAuthState,
 	type WASocket,
 } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { sanitizeFileName } from "../file-utils.ts";
+import { bufferToImageBlock } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** WhatsApp 凭据目录路径。 */
 export function whatsappAuthDir(dataDir: string, botId: string): string {
@@ -42,8 +45,26 @@ function extractWhatsappText(message: unknown): string {
 	const msg = message as {
 		conversation?: string;
 		extendedTextMessage?: { text?: string };
+		imageMessage?: { caption?: string };
+		documentMessage?: { caption?: string };
 	} | undefined;
-	return (msg?.conversation ?? msg?.extendedTextMessage?.text ?? "").trim();
+	return (
+		msg?.conversation ??
+		msg?.extendedTextMessage?.text ??
+		msg?.imageMessage?.caption ??
+		msg?.documentMessage?.caption ??
+		""
+	).trim();
+}
+
+function hasWhatsappImage(message: unknown): boolean {
+	const msg = message as { imageMessage?: unknown } | undefined;
+	return typeof msg?.imageMessage === "object" && msg.imageMessage !== null;
+}
+
+function hasWhatsappDocument(message: unknown): boolean {
+	const msg = message as { documentMessage?: unknown } | undefined;
+	return typeof msg?.documentMessage === "object" && msg.documentMessage !== null;
 }
 
 function disconnectStatusCode(error: unknown): number | undefined {
@@ -164,17 +185,60 @@ export class WhatsAppBaileysAdapter implements ImAdapter {
 				if (Number.isFinite(ts) && ts > 0 && ts < this.startedAtSec - 5) continue;
 				const chatId = entry.key.remoteJid ?? "";
 				const text = extractWhatsappText(entry.message);
-				if (!chatId || !text) continue;
-				const inbound: InboundMessage = {
-					botId: this.opts.botId,
-					channel: "whatsapp",
-					chatId,
-					senderId: entry.key.participant ?? chatId,
-					messageId: entry.key.id ?? String(Date.now()),
-					text,
-					timestamp: ts > 0 ? ts * 1000 : Date.now(),
-				};
-				void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
+				const hasImage = hasWhatsappImage(entry.message);
+				const hasDoc = hasWhatsappDocument(entry.message);
+				if (!chatId || (!text && !hasImage && !hasDoc)) continue;
+				void (async () => {
+					let images: ImageBlock[] | undefined;
+					let imageError: string | undefined;
+					if (hasImage) {
+						try {
+							const rawBytes = await downloadMediaMessage(entry, "buffer", {});
+							const mime = (entry.message as { imageMessage?: { mimetype?: string } } | undefined)?.imageMessage
+								?.mimetype;
+							images = [
+								bufferToImageBlock(rawBytes as Buffer, {
+									name: "whatsapp-image.png",
+									fallbackMimeType: mime,
+								}),
+							];
+						} catch (error) {
+							imageError = error instanceof Error ? error.message : String(error);
+						}
+					}
+					let files: InboundFile[] | undefined;
+					let fileError: string | undefined;
+					if (hasDoc) {
+						try {
+							const rawBytes = await downloadMediaMessage(entry, "buffer", {});
+							const doc = (entry.message as { documentMessage?: { fileName?: string; mimetype?: string } } | undefined)
+								?.documentMessage;
+							files = [
+								{
+									name: sanitizeFileName(doc?.fileName || "whatsapp-file.bin"),
+									bytes: rawBytes as Buffer,
+									mimeType: doc?.mimetype,
+								},
+							];
+						} catch (error) {
+							fileError = error instanceof Error ? error.message : String(error);
+						}
+					}
+					const inbound: InboundMessage = {
+						botId: this.opts.botId,
+						channel: "whatsapp",
+						chatId,
+						senderId: entry.key.participant ?? chatId,
+						messageId: entry.key.id ?? String(Date.now()),
+						text,
+						...(images === undefined ? {} : { images }),
+						...(imageError === undefined ? {} : { imageError }),
+						...(files === undefined ? {} : { files }),
+						...(fileError === undefined ? {} : { fileError }),
+						timestamp: ts > 0 ? ts * 1000 : Date.now(),
+					};
+					await this.opts.onMessage(inbound);
+				})().catch(() => undefined);
 			}
 		});
 
@@ -247,6 +311,26 @@ export class WhatsAppBaileysAdapter implements ImAdapter {
 			throw new Error("WhatsApp 未连接");
 		}
 		await socket.sendMessage(chatId, { text });
+	}
+
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		const socket = this.socket;
+		if (socket === undefined || !this.connected) {
+			throw new Error("WhatsApp 未连接");
+		}
+		await socket.sendMessage(chatId, { image: image.bytes, mimetype: image.mimeType });
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		const socket = this.socket;
+		if (socket === undefined || !this.connected) {
+			throw new Error("WhatsApp 未连接");
+		}
+		await socket.sendMessage(chatId, {
+			document: file.bytes,
+			mimetype: file.mimeType,
+			fileName: file.fileName,
+		});
 	}
 
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {

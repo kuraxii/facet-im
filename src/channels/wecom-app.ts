@@ -7,7 +7,8 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { WecomCrypto } from "@wecom/aibot-node-sdk";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { fetchImageBlockFromUrl } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 企微自建应用默认 API 地址。 */
 export const WECOM_APP_DEFAULT_API_BASE = "https://qyapi.weixin.qq.com";
@@ -50,12 +51,14 @@ export function splitUtf8ByBytes(text: string, maxBytes: number = WECOM_APP_TEXT
 	return chunks;
 }
 
-/** 规范化解密后的企微自建应用明文回调（兼容 XML 与 JSON）。 */
+/** 规范化解密后的企微自建应用明文回调（兼容 XML 与 JSON，支持文本与图片消息）。 */
 export function parseWecomAppPlainMessage(raw: string): {
 	msgId: string;
 	chatId: string;
 	senderId: string;
 	text: string;
+	imageMediaId?: string;
+	imageUrl?: string;
 	timestamp: number;
 } | undefined {
 	const trimmed = raw.trim();
@@ -64,15 +67,22 @@ export function parseWecomAppPlainMessage(raw: string): {
 		const xml = parseWecomAppXmlBody(trimmed);
 		const msgType = (xml.MsgType ?? xml.msgtype ?? "").toLowerCase();
 		const text = (xml.Content ?? "").trim();
+		const imageMediaId = (xml.MediaId ?? xml.mediaId ?? "").trim() || undefined;
+		const imageUrl = (xml.PicUrl ?? xml.picUrl ?? "").trim() || undefined;
 		const sender = (xml.FromUserName ?? "").trim();
 		const chatId = (xml.ChatId ?? "").trim() || sender;
-		if (msgType !== "text" || !text || !chatId) return undefined;
+		if (!chatId) return undefined;
+		if (msgType === "text" && !text) return undefined;
+		if (msgType === "image" && !imageMediaId && !imageUrl) return undefined;
+		if (msgType !== "text" && msgType !== "image") return undefined;
 		const createSec = Number(xml.CreateTime ?? xml.createTime ?? 0);
 		return {
 			msgId: xml.MsgId || xml.msgid || String(Date.now()),
 			chatId,
 			senderId: sender || chatId,
-			text,
+			text: msgType === "text" ? text : "",
+			...(msgType === "image" && imageMediaId ? { imageMediaId } : {}),
+			...(msgType === "image" && imageUrl ? { imageUrl } : {}),
 			timestamp: Number.isFinite(createSec) && createSec > 0 ? createSec * 1000 : Date.now(),
 		};
 	}
@@ -84,17 +94,25 @@ export function parseWecomAppPlainMessage(raw: string): {
 			from?: { userid?: string };
 			chatid?: string;
 			text?: { content?: string };
+			image?: { media_id?: string; url?: string };
 		};
 		const msgType = String(data.msgtype ?? "").toLowerCase();
 		const text = String(data.text?.content ?? "").trim();
+		const imageMediaId = typeof data.image?.media_id === "string" ? data.image.media_id.trim() || undefined : undefined;
+		const imageUrl = typeof data.image?.url === "string" ? data.image.url.trim() || undefined : undefined;
 		const sender = String(data.from?.userid ?? "").trim();
 		const chatId = String(data.chatid ?? "").trim() || sender;
-		if (msgType !== "text" || !text || !chatId) return undefined;
+		if (!chatId) return undefined;
+		if (msgType === "text" && !text) return undefined;
+		if (msgType === "image" && !imageMediaId && !imageUrl) return undefined;
+		if (msgType !== "text" && msgType !== "image") return undefined;
 		return {
 			msgId: data.msgid || String(Date.now()),
 			chatId,
 			senderId: sender || chatId,
-			text,
+			text: msgType === "text" ? text : "",
+			...(msgType === "image" && imageMediaId ? { imageMediaId } : {}),
+			...(msgType === "image" && imageUrl ? { imageUrl } : {}),
 			timestamp: typeof data.createTime === "number" ? data.createTime * 1000 : Date.now(),
 		};
 	} catch {
@@ -255,16 +273,32 @@ export class WecomAppAdapter implements ImAdapter {
 			onInbound: (plain) => {
 				const parsed = parseWecomAppPlainMessage(plain);
 				if (parsed === undefined) return;
-				const inbound: InboundMessage = {
-					botId: this.opts.botId,
-					channel: "wecom-app",
-					chatId: parsed.chatId,
-					senderId: parsed.senderId,
-					messageId: parsed.msgId,
-					text: parsed.text,
-					timestamp: parsed.timestamp,
-				};
-				void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
+				void (async () => {
+					let images: ImageBlock[] | undefined;
+					let imageError: string | undefined;
+					if (parsed.imageMediaId || parsed.imageUrl) {
+						try {
+							const downloadUrl = parsed.imageMediaId
+								? `${this.baseUrl}/cgi-bin/media/get?access_token=${encodeURIComponent(await this.getAccessToken(false))}&media_id=${encodeURIComponent(parsed.imageMediaId)}`
+								: (parsed.imageUrl as string);
+							images = [await fetchImageBlockFromUrl(downloadUrl, { name: "wecom-app-image.png" })];
+						} catch (error) {
+							imageError = error instanceof Error ? error.message : String(error);
+						}
+					}
+					const inbound: InboundMessage = {
+						botId: this.opts.botId,
+						channel: "wecom-app",
+						chatId: parsed.chatId,
+						senderId: parsed.senderId,
+						messageId: parsed.msgId,
+						text: parsed.text,
+						...(images === undefined ? {} : { images }),
+						...(imageError === undefined ? {} : { imageError }),
+						timestamp: parsed.timestamp,
+					};
+					await this.opts.onMessage(inbound);
+				})().catch(() => undefined);
 			},
 		});
 		this.listening = true;
@@ -298,6 +332,76 @@ export class WecomAppAdapter implements ImAdapter {
 				}
 				throw new Error(data.errmsg || `企微自建应用发送失败 (${String(data.errcode ?? response.status)})`);
 			}
+		}
+	}
+
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		const token = await this.getAccessToken(false);
+		const form = new FormData();
+		form.append("media", new Blob([new Uint8Array(image.bytes)], { type: image.mimeType }), image.fileName);
+		const uploadResp = await fetch(
+			`${this.baseUrl}/cgi-bin/media/upload?access_token=${encodeURIComponent(token)}&type=image`,
+			{ method: "POST", body: form },
+		);
+		const uploadData = (await uploadResp.json().catch(() => ({}))) as {
+			errcode?: number;
+			errmsg?: string;
+			media_id?: string;
+		};
+		if (!uploadResp.ok || !uploadData.media_id || (uploadData.errcode !== undefined && uploadData.errcode !== 0)) {
+			throw new Error(uploadData.errmsg || `企微自建应用图片上传失败 (${String(uploadData.errcode ?? uploadResp.status)})`);
+		}
+		const sendResp = await fetch(`${this.baseUrl}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				touser: chatId,
+				msgtype: "image",
+				agentid: Number(this.opts.agentId) || this.opts.agentId,
+				image: { media_id: uploadData.media_id },
+			}),
+		});
+		const sendData = (await sendResp.json().catch(() => ({}))) as { errcode?: number; errmsg?: string };
+		if (!sendResp.ok || (sendData.errcode !== undefined && sendData.errcode !== 0)) {
+			if (sendData.errcode === 40014 || sendData.errcode === 42001) {
+				this.accessToken = undefined;
+			}
+			throw new Error(sendData.errmsg || `企微自建应用图片发送失败 (${String(sendData.errcode ?? sendResp.status)})`);
+		}
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		const token = await this.getAccessToken(false);
+		const form = new FormData();
+		form.append("media", new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.fileName);
+		const uploadResp = await fetch(
+			`${this.baseUrl}/cgi-bin/media/upload?access_token=${encodeURIComponent(token)}&type=file`,
+			{ method: "POST", body: form },
+		);
+		const uploadData = (await uploadResp.json().catch(() => ({}))) as {
+			errcode?: number;
+			errmsg?: string;
+			media_id?: string;
+		};
+		if (!uploadResp.ok || !uploadData.media_id || (uploadData.errcode !== undefined && uploadData.errcode !== 0)) {
+			throw new Error(uploadData.errmsg || `企微自建应用文件上传失败 (${String(uploadData.errcode ?? uploadResp.status)})`);
+		}
+		const sendResp = await fetch(`${this.baseUrl}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				touser: chatId,
+				msgtype: "file",
+				agentid: Number(this.opts.agentId) || this.opts.agentId,
+				file: { media_id: uploadData.media_id },
+			}),
+		});
+		const sendData = (await sendResp.json().catch(() => ({}))) as { errcode?: number; errmsg?: string };
+		if (!sendResp.ok || (sendData.errcode !== undefined && sendData.errcode !== 0)) {
+			if (sendData.errcode === 40014 || sendData.errcode === 42001) {
+				this.accessToken = undefined;
+			}
+			throw new Error(sendData.errmsg || `企微自建应用文件发送失败 (${String(sendData.errcode ?? sendResp.status)})`);
 		}
 	}
 

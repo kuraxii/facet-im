@@ -4,7 +4,9 @@
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import nodemailer, { type Transporter } from "nodemailer";
-import type { BotConnectionStatus, ImAdapter, InboundMessage } from "../types.ts";
+import { sanitizeFileName } from "../file-utils.ts";
+import { bufferToImageBlock } from "../image-utils.ts";
+import type { BotConnectionStatus, ImAdapter, ImageBlock, InboundFile, InboundMessage, OutboundFile, OutboundImage } from "../types.ts";
 
 /** 剥离邮件正文中的引用历史，避免反复把整段往来喂给模型。 */
 export function stripQuotedEmailHistory(text: string): string {
@@ -139,6 +141,46 @@ export class EmailImapSmtpAdapter implements ImAdapter {
 		});
 	}
 
+	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
+		if (this.smtp === undefined) {
+			throw new Error("SMTP 客户端未初始化");
+		}
+		const meta = this.threads.get(chatId);
+		if (meta === undefined) {
+			throw new Error("未找到邮件线程上下文");
+		}
+		const subject = /^re:/i.test(meta.subject) ? meta.subject : `Re: ${meta.subject}`;
+		await this.smtp.sendMail({
+			from: this.opts.address,
+			to: meta.to,
+			subject,
+			text: `见附件图片：${image.fileName}`,
+			attachments: [{ filename: image.fileName, content: image.bytes, contentType: image.mimeType }],
+			...(meta.messageId ? { inReplyTo: meta.messageId } : {}),
+			...(meta.references.length > 0 ? { references: meta.references.join(" ") } : {}),
+		});
+	}
+
+	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
+		if (this.smtp === undefined) {
+			throw new Error("SMTP 客户端未初始化");
+		}
+		const meta = this.threads.get(chatId);
+		if (meta === undefined) {
+			throw new Error("未找到邮件线程上下文");
+		}
+		const subject = /^re:/i.test(meta.subject) ? meta.subject : `Re: ${meta.subject}`;
+		await this.smtp.sendMail({
+			from: this.opts.address,
+			to: meta.to,
+			subject,
+			text: `见附件文件：${file.fileName}`,
+			attachments: [{ filename: file.fileName, content: file.bytes, contentType: file.mimeType }],
+			...(meta.messageId ? { inReplyTo: meta.messageId } : {}),
+			...(meta.references.length > 0 ? { references: meta.references.join(" ") } : {}),
+		});
+	}
+
 	async checkHealth(): Promise<{ ok: boolean; detail?: string }> {
 		try {
 			await this.connectImap();
@@ -194,7 +236,30 @@ export class EmailImapSmtpAdapter implements ImAdapter {
 			const from = parsed.from?.value?.[0]?.address?.trim() ?? "";
 			if (!from) continue;
 			const body = stripQuotedEmailHistory(parsed.text ?? "");
-			if (!body) continue;
+			const images: ImageBlock[] = [];
+			const files: InboundFile[] = [];
+			for (const att of parsed.attachments ?? []) {
+				if (!Buffer.isBuffer(att.content)) continue;
+				if (att.contentType?.toLowerCase().startsWith("image/")) {
+					try {
+						images.push(
+							bufferToImageBlock(att.content, {
+								name: att.filename || "email-image.png",
+								fallbackMimeType: att.contentType,
+							}),
+						);
+					} catch {
+						// 忽略超限或损坏的图片附件
+					}
+				} else if (att.content.byteLength > 0) {
+					files.push({
+						name: sanitizeFileName(att.filename || "email-attachment.bin"),
+						bytes: att.content,
+						mimeType: att.contentType,
+					});
+				}
+			}
+			if (!body && images.length === 0 && files.length === 0) continue;
 			const refs = Array.isArray(parsed.references)
 				? parsed.references
 				: typeof parsed.references === "string"
@@ -219,6 +284,8 @@ export class EmailImapSmtpAdapter implements ImAdapter {
 				senderId: from,
 				messageId: parsed.messageId || String(uid),
 				text: body,
+				...(images.length > 0 ? { images } : {}),
+				...(files.length > 0 ? { files } : {}),
 				timestamp: parsed.date?.getTime() ?? Date.now(),
 			};
 			void Promise.resolve(this.opts.onMessage(inbound)).catch(() => undefined);
