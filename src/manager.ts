@@ -70,6 +70,7 @@ export class ImManager {
 	async start(): Promise<void> {
 		await this.store.load();
 		this.registerRpcs();
+		this.registerMcpTools();
 		for (const bot of this.store.listBots()) {
 			if (bot.enabled) {
 				void this.startBot(bot.id);
@@ -335,50 +336,9 @@ export class ImManager {
 			return { bot: this.viewOf(updated), bots: this.listViews() };
 		});
 
-		// 主动推送 RPC：允许外部/自动化向指定机器人的聊天主动发送文本、图片或文件
+		// 主动推送 RPC：允许外部/自动化向指定渠道的聊天主动发送文本、图片或文件
 		this.ctx.registerRpc("bot.sendProactive", async (params) => {
-			const input = isRecord(params) ? params : {};
-			const botId = typeof input.botId === "string" ? input.botId.trim() : "";
-			const adapter = this.adapters.get(botId);
-			if (!botId || adapter === undefined) {
-				throw new Error(`渠道未运行或不存在: ${botId}`);
-			}
-			const bindings = this.store.listBindings(botId);
-			const requestedChatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
-			const binding = requestedChatId
-				? bindings.find((b) => b.chatId === requestedChatId)
-				: bindings[0];
-			const chatId = requestedChatId || binding?.chatId || "";
-			if (!chatId) {
-				throw new Error("未找到可推送的目标聊天，请先发送一条消息或显式指定 chatId");
-			}
-			const sendOpts = binding?.contextToken ? { contextToken: binding.contextToken } : undefined;
-			const text = typeof input.text === "string" ? input.text.trim() : "";
-			if (text.length > 0) {
-				await adapter.sendText(chatId, text, sendOpts);
-			}
-			const imagePath = typeof input.imagePath === "string" ? input.imagePath.trim() : "";
-			if (imagePath.length > 0) {
-				if (adapter.sendImage === undefined) {
-					throw new Error("当前渠道不支持主动发送图片");
-				}
-				const bytes = await readFile(imagePath);
-				const mimeType = detectImageMimeType(bytes) ?? "image/png";
-				await adapter.sendImage(chatId, { bytes, mimeType, fileName: basename(imagePath) }, sendOpts);
-			}
-			const filePath = typeof input.filePath === "string" ? input.filePath.trim() : "";
-			if (filePath.length > 0) {
-				if (adapter.sendFile === undefined) {
-					throw new Error("当前渠道不支持主动发送文件");
-				}
-				const bytes = await readFile(filePath);
-				await adapter.sendFile(
-					chatId,
-					{ bytes, mimeType: "application/octet-stream", fileName: basename(filePath) },
-					sendOpts,
-				);
-			}
-			return { ok: true, botId, chatId };
+			return await this.sendProactive(isRecord(params) ? params : {});
 		});
 
 		this.ctx.registerRpc("bot.toggle", async (params) => {
@@ -459,6 +419,132 @@ export class ImManager {
 			const botId = typeof input.botId === "string" ? input.botId : "";
 			return { sessions: this.store.listBindings(botId) };
 		});
+	}
+
+	/** 向宿主内置 MCP 注册 IM 渠道查询与主动推送工具（宿主不支持时安静跳过）。 */
+	private registerMcpTools(): void {
+		if (typeof this.ctx.registerMcpTool !== "function") {
+			return;
+		}
+		this.ctx.registerMcpTool({
+			name: "list_channels",
+			description:
+				"List configured IM channels (WeChat, Feishu, Telegram, etc.), their online status, and recent bound chat targets for proactive messaging.",
+			inputSchema: {
+				type: "object",
+				properties: {},
+				additionalProperties: false,
+			},
+			annotations: {
+				readOnlyHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
+			allowInAutomation: true,
+			execute: () => ({
+				channels: this.listViews().map((item) => ({
+					botId: item.id,
+					channel: item.channel,
+					name: item.name,
+					enabled: item.enabled,
+					status: item.status,
+					running: this.adapters.has(item.id),
+					chats: this.store.listBindings(item.id).map((binding) => ({
+						chatId: binding.chatId,
+						title: binding.title,
+						updatedAt: binding.updatedAt,
+					})),
+				})),
+			}),
+		});
+
+		this.ctx.registerMcpTool({
+			name: "send_message",
+			description:
+				"Proactively send a text message, local image (`imagePath`), and/or local file (`filePath`) to a running IM channel. " +
+				"Omit `botId` when only one channel is running; omit `chatId` to send to the most recent bound chat.",
+			inputSchema: {
+				type: "object",
+				properties: {
+					botId: {
+						type: "string",
+						description: "Target channel instance id from `list_channels`; optional if only one channel is running.",
+					},
+					chatId: {
+						type: "string",
+						description: "Optional target chat id; defaults to the most recent bound chat on that channel.",
+					},
+					text: { type: "string", description: "Optional message text to send." },
+					imagePath: { type: "string", description: "Optional absolute path to a local image file to send." },
+					filePath: { type: "string", description: "Optional absolute path to a local file to send." },
+				},
+				additionalProperties: false,
+			},
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: false,
+				idempotentHint: false,
+				openWorldHint: true,
+			},
+			allowInAutomation: true,
+			execute: async (args) => await this.sendProactive(args),
+		});
+	}
+
+	private async sendProactive(input: Record<string, unknown>): Promise<{ ok: true; botId: string; chatId: string }> {
+		let botId = typeof input.botId === "string" ? input.botId.trim() : "";
+		if (!botId) {
+			const runningIds = [...this.adapters.keys()];
+			if (runningIds.length === 1) {
+				botId = runningIds[0]!;
+			} else if (runningIds.length === 0) {
+				throw new Error("当前没有运行中的 IM 渠道");
+			} else {
+				throw new Error(`存在多个运行中的 IM 渠道（${runningIds.join(", ")}），请显式指定 botId`);
+			}
+		}
+		const adapter = this.adapters.get(botId);
+		if (adapter === undefined) {
+			throw new Error(`渠道未运行或不存在: ${botId}`);
+		}
+		const bindings = this.store.listBindings(botId);
+		const requestedChatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+		const binding = requestedChatId ? bindings.find((b) => b.chatId === requestedChatId) : bindings[0];
+		const chatId = requestedChatId || binding?.chatId || "";
+		if (!chatId) {
+			throw new Error("未找到可推送的目标聊天，请先发送一条消息或显式指定 chatId");
+		}
+		const text = typeof input.text === "string" ? input.text.trim() : "";
+		const imagePath = typeof input.imagePath === "string" ? input.imagePath.trim() : "";
+		const filePath = typeof input.filePath === "string" ? input.filePath.trim() : "";
+		if (!text && !imagePath && !filePath) {
+			throw new Error("text、imagePath、filePath 至少需要提供一项");
+		}
+		const sendOpts = binding?.contextToken ? { contextToken: binding.contextToken } : undefined;
+		if (text.length > 0) {
+			await adapter.sendText(chatId, text, sendOpts);
+		}
+		if (imagePath.length > 0) {
+			if (adapter.sendImage === undefined) {
+				throw new Error("当前渠道不支持主动发送图片");
+			}
+			const bytes = await readFile(imagePath);
+			const mimeType = detectImageMimeType(bytes) ?? "image/png";
+			await adapter.sendImage(chatId, { bytes, mimeType, fileName: basename(imagePath) }, sendOpts);
+		}
+		if (filePath.length > 0) {
+			if (adapter.sendFile === undefined) {
+				throw new Error("当前渠道不支持主动发送文件");
+			}
+			const bytes = await readFile(filePath);
+			await adapter.sendFile(
+				chatId,
+				{ bytes, mimeType: "application/octet-stream", fileName: basename(filePath) },
+				sendOpts,
+			);
+		}
+		return { ok: true, botId, chatId };
 	}
 
 	private async addFormBot(channelId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {

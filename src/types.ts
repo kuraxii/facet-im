@@ -172,12 +172,28 @@ export interface PluginSessionsFacade {
 	deleteOwnedSessions(scope?: string): Promise<number>;
 }
 
+/** 向 Facet 内置 MCP 注册的插件工具定义（运行时按能力检测可选调用）。 */
+export interface PluginMcpToolDefinition {
+	readonly name: string;
+	readonly description: string;
+	readonly inputSchema: Record<string, unknown>;
+	readonly annotations?: {
+		readOnlyHint?: boolean;
+		destructiveHint?: boolean;
+		idempotentHint?: boolean;
+		openWorldHint?: boolean;
+	};
+	readonly allowInAutomation?: boolean;
+	execute(args: Record<string, unknown>): Promise<unknown> | unknown;
+}
+
 /** Facet 宿主注入的插件运行时上下文。 */
 export interface FacetPluginRuntimeContext {
 	readonly pluginId: string;
 	readonly dataDir: string;
 	readonly secrets: PluginSecretStore;
 	registerRpc(method: string, handler: (params: unknown) => Promise<unknown> | unknown): void;
+	registerMcpTool?(tool: PluginMcpToolDefinition): () => void;
 	setBadge(badge: PluginBadge | undefined): void;
 	emitChanged(): void;
 	readonly log: {
@@ -188,7 +204,7 @@ export interface FacetPluginRuntimeContext {
 	readonly sessions: PluginSessionsFacade;
 }
 
-/** 支持的 IM 渠道标识（完整对齐 `dsh-im` 13 平台）。 */
+/** 支持的 13 个 IM 渠道标识。 */
 export type BotChannel =
 	| "weixin"
 	| "feishu"
