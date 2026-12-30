@@ -355,7 +355,7 @@ export class ImBridge {
 				return;
 			}
 			case "sessions": {
-				const combined = this.collectSelectableSessions(bot.id);
+				const combined = await this.collectSelectableSessions(bot.id);
 				this.sessionListCache.set(key, combined);
 				if (combined.length === 0) {
 					await this.reply(adapter, message, "暂无可切换的会话。");
@@ -378,7 +378,7 @@ export class ImBridge {
 					await this.reply(adapter, message, "用法：/session <序号|ID|关键词>（可先发 /sessions 查看列表）");
 					return;
 				}
-				const candidates = this.sessionListCache.get(key) ?? this.collectSelectableSessions(bot.id);
+				const candidates = this.sessionListCache.get(key) ?? (await this.collectSelectableSessions(bot.id));
 				const idx = /^\d+$/.test(cmd.target) ? Number.parseInt(cmd.target, 10) - 1 : -1;
 				const q = cmd.target.toLowerCase();
 				const matched =
@@ -498,9 +498,13 @@ export class ImBridge {
 		}
 	}
 
-	private collectSelectableSessions(botId: string): SessionListItem[] {
+	private async collectSelectableSessions(botId: string): Promise<SessionListItem[]> {
+		const [owned, visible] = await Promise.all([
+			Promise.resolve(this.ctx.sessions.listOwnedSessions(botId)),
+			Promise.resolve(this.ctx.sessions.listSessions()),
+		]);
 		const byPath = new Map<string, SessionListItem>();
-		for (const item of [...this.ctx.sessions.listOwnedSessions(botId), ...this.ctx.sessions.listSessions()]) {
+		for (const item of [...owned, ...visible]) {
 			if (!byPath.has(item.summary.path)) {
 				byPath.set(item.summary.path, item);
 			}

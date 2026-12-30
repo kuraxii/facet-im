@@ -138,8 +138,8 @@ export interface PluginSecretStore {
 
 /** 插件后端可调用的受控会话门面。 */
 export interface PluginSessionsFacade {
-	listSessions(): SessionListItem[];
-	listOwnedSessions(scope?: string): SessionListItem[];
+	listSessions(): Promise<SessionListItem[]> | SessionListItem[];
+	listOwnedSessions(scope?: string): Promise<SessionListItem[]> | SessionListItem[];
 	createSession(options?: {
 		cwd?: string;
 		name?: string;
