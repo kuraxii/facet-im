@@ -183,11 +183,11 @@ export class QqBotAdapter implements ImAdapter {
 	async sendText(chatId: string, text: string): Promise<void> {
 		const bot = this.bot;
 		if (bot === undefined || !this.ready) {
-			throw new Error("QQ 机器人未连接");
+			throw new Error("QQ 未连接");
 		}
 		const target = this.replyTargets.get(chatId);
 		if (target === undefined) {
-			throw new Error("未找到 QQ 会话目标，请先向机器人发送消息");
+			throw new Error("未找到 QQ 会话目标，请先发送消息");
 		}
 		await bot.sendText(target, text);
 	}
@@ -197,11 +197,11 @@ export class QqBotAdapter implements ImAdapter {
 			| (QQBot & { sendImage?: (target: ReplyTarget, payload: { buffer: Buffer }) => Promise<unknown> })
 			| undefined;
 		if (bot === undefined || !this.ready) {
-			throw new Error("QQ 机器人未连接");
+			throw new Error("QQ 未连接");
 		}
 		const target = this.replyTargets.get(chatId);
 		if (target === undefined) {
-			throw new Error("未找到 QQ 会话目标，请先向机器人发送消息");
+			throw new Error("未找到 QQ 会话目标，请先发送消息");
 		}
 		if (typeof bot.sendImage !== "function") {
 			throw new Error("当前 QQ SDK 不支持图片发送");
@@ -214,11 +214,11 @@ export class QqBotAdapter implements ImAdapter {
 			| (QQBot & { sendFile?: (target: ReplyTarget, payload: { buffer: Buffer }, opts?: { fileName?: string }) => Promise<unknown> })
 			| undefined;
 		if (bot === undefined || !this.ready) {
-			throw new Error("QQ 机器人未连接");
+			throw new Error("QQ 未连接");
 		}
 		const target = this.replyTargets.get(chatId);
 		if (target === undefined) {
-			throw new Error("未找到 QQ 会话目标，请先向机器人发送消息");
+			throw new Error("未找到 QQ 会话目标，请先发送消息");
 		}
 		if (typeof bot.sendFile !== "function") {
 			throw new Error("当前 QQ SDK 不支持文件发送");

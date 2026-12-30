@@ -112,7 +112,7 @@ export async function startWhatsAppQrSession(options: StartWhatsAppQrOptions): P
 			completed = true;
 			const rawJid = socket.user?.id ?? state.creds.me?.id ?? "";
 			const accountJid = rawJid ? jidNormalizedUser(rawJid) : options.botId;
-			const name = socket.user?.name?.trim() || state.creds.me?.name?.trim() || "WhatsApp 机器人";
+			const name = socket.user?.name?.trim() || state.creds.me?.name?.trim() || "WhatsApp";
 			socket.end(undefined);
 			options.onConnected({ accountJid, name });
 			return;

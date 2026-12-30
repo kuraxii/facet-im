@@ -187,7 +187,7 @@ export class DingtalkStreamAdapter implements ImAdapter {
 	async sendText(chatId: string, text: string): Promise<void> {
 		const hook = this.webhooks.get(chatId);
 		if (hook === undefined) {
-			throw new Error("未找到钉钉会话 sessionWebhook，请先在钉钉里向机器人发一条消息");
+			throw new Error("未找到钉钉会话 sessionWebhook，请先在钉钉里发送一条消息");
 		}
 		if (typeof hook.expiredAt === "number" && Date.now() >= hook.expiredAt) {
 			throw new Error("钉钉 sessionWebhook 已过期，请重新发消息激活会话");
@@ -209,7 +209,7 @@ export class DingtalkStreamAdapter implements ImAdapter {
 	async sendImage(chatId: string, image: OutboundImage): Promise<void> {
 		const target = this.chatTargets.get(chatId);
 		if (target === undefined) {
-			throw new Error("未找到钉钉会话目标，请先在钉钉里向机器人发一条消息");
+			throw new Error("未找到钉钉会话目标，请先在钉钉里发送一条消息");
 		}
 		const token = await this.verifyAccessToken();
 		const uploadUrl = new URL("https://oapi.dingtalk.com/media/upload");
@@ -253,7 +253,7 @@ export class DingtalkStreamAdapter implements ImAdapter {
 	async sendFile(chatId: string, file: OutboundFile): Promise<void> {
 		const target = this.chatTargets.get(chatId);
 		if (target === undefined) {
-			throw new Error("未找到钉钉会话目标，请先在钉钉里向机器人发一条消息");
+			throw new Error("未找到钉钉会话目标，请先在钉钉里发送一条消息");
 		}
 		const token = await this.verifyAccessToken();
 		const uploadUrl = new URL("https://oapi.dingtalk.com/media/upload");

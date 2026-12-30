@@ -422,7 +422,7 @@ export class ImBridge {
 				const binding = this.store.getBinding(bot.id, message.chatId);
 				const modelText = bot.model === undefined ? "默认模型" : `${bot.model.provider}/${bot.model.id}`;
 				const lines = [
-					`机器人：${bot.name} (${bot.channel})`,
+					`渠道：${bot.name} (${bot.channel})`,
 					`模型：${modelText}`,
 					`思考档位：${bot.thinkingLevel ?? "默认"}`,
 					`工作目录：${binding?.cwd ?? bot.cwd ?? "宿主默认"}`,

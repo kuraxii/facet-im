@@ -138,7 +138,7 @@ function buildBotCard(
 					size: "sm",
 					confirm: {
 						title: `移除 ${bot.name}`,
-						description: "将停止机器人、删除本地凭据并清理其名下的隐藏会话。",
+						description: "将断开连接、删除本地凭据并清理其名下的隐藏会话。",
 						confirmLabel: "移除",
 						tone: "danger",
 					},
@@ -278,8 +278,7 @@ export function buildImViewDocument(input: BuildImViewInput): Record<string, unk
 				: {};
 
 	return {
-		title: "IM 机器人",
-		subtitle: "v0.2.0",
+		title: "IM",
 		nav: CHANNEL_CATALOG.map((item) => ({
 			id: item.id,
 			label: item.label,

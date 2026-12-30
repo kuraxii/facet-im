@@ -106,7 +106,7 @@ export const IM_HELP_TEXT = [
 	"/model [关键词] — 查看或切换模型",
 	"/thinking <off|minimal|low|medium|high|xhigh|max> — 切换思考档位",
 	"/cwd <路径> — 切换后续新建会话的默认目录",
-	"/status — 查看当前机器人与会话状态",
+	"/status — 查看当前渠道与会话状态",
 	"/help — 查看本帮助",
 ].join("\n");
 

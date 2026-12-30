@@ -119,7 +119,7 @@ export class WecomWsAdapter implements ImAdapter {
 	async sendText(chatId: string, text: string): Promise<void> {
 		const client = this.client;
 		if (client === undefined || !this.authenticated) {
-			throw new Error("企业微信智能机器人未连接");
+			throw new Error("企业微信未连接");
 		}
 		const frame = this.lastFrames.get(chatId);
 		if (frame !== undefined && typeof client.replyStream === "function") {
@@ -138,7 +138,7 @@ export class WecomWsAdapter implements ImAdapter {
 			  })
 			| undefined;
 		if (client === undefined || !this.authenticated) {
-			throw new Error("企业微信智能机器人未连接");
+			throw new Error("企业微信未连接");
 		}
 		if (typeof client.uploadMedia !== "function" || typeof client.sendMediaMessage !== "function") {
 			throw new Error("当前企业微信 SDK 不支持图片发送");
@@ -158,7 +158,7 @@ export class WecomWsAdapter implements ImAdapter {
 			  })
 			| undefined;
 		if (client === undefined || !this.authenticated) {
-			throw new Error("企业微信智能机器人未连接");
+			throw new Error("企业微信未连接");
 		}
 		if (typeof client.uploadMedia !== "function" || typeof client.sendMediaMessage !== "function") {
 			throw new Error("当前企业微信 SDK 不支持文件发送");

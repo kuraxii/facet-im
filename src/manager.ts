@@ -193,7 +193,7 @@ export class ImManager {
 			const bot: BotConfig = {
 				id: botId,
 				channel: "weixin",
-				name: "微信机器人",
+				name: "微信",
 				enabled: true,
 				accountLabel: result.ilinkBotId,
 				baseUrl: result.baseUrl,
@@ -207,7 +207,7 @@ export class ImManager {
 			return {
 				status: "confirmed",
 				bot: this.viewOf(bot),
-				toast: { message: "微信机器人已上线", tone: "ok" },
+				toast: { message: "微信已上线", tone: "ok" },
 			};
 		});
 
@@ -341,7 +341,7 @@ export class ImManager {
 			const botId = typeof input.botId === "string" ? input.botId.trim() : "";
 			const adapter = this.adapters.get(botId);
 			if (!botId || adapter === undefined) {
-				throw new Error(`机器人未运行或不存在: ${botId}`);
+				throw new Error(`渠道未运行或不存在: ${botId}`);
 			}
 			const bindings = this.store.listBindings(botId);
 			const requestedChatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
@@ -350,7 +350,7 @@ export class ImManager {
 				: bindings[0];
 			const chatId = requestedChatId || binding?.chatId || "";
 			if (!chatId) {
-				throw new Error("未找到可推送的目标聊天，请先向机器人发送一条消息或显式指定 chatId");
+				throw new Error("未找到可推送的目标聊天，请先发送一条消息或显式指定 chatId");
 			}
 			const sendOpts = binding?.contextToken ? { contextToken: binding.contextToken } : undefined;
 			const text = typeof input.text === "string" ? input.text.trim() : "";
@@ -410,9 +410,9 @@ export class ImManager {
 				this.syncBadge();
 				return {
 					ok: false,
-					detail: "机器人未启动",
+					detail: "未启动",
 					bots: this.listViews(),
-					toast: { message: "机器人未启动", tone: "warn" },
+					toast: { message: "未启动", tone: "warn" },
 				};
 			}
 			const health = await adapter.checkHealth();
@@ -516,7 +516,7 @@ export class ImManager {
 		return {
 			bot: this.viewOf(bot),
 			bots: this.listViews(),
-			toast: { message: `${spec.label}机器人已添加`, tone: "ok" },
+			toast: { message: `${spec.label}已接入`, tone: "ok" },
 		};
 	}
 

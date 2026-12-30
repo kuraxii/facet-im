@@ -10,7 +10,7 @@ function makeBot(overrides: Partial<BotRuntimeView> = {}): BotRuntimeView {
 	return {
 		id: "wx-1",
 		channel: "weixin",
-		name: "微信机器人",
+		name: "微信",
 		enabled: true,
 		accountLabel: "bot-01",
 		createdAt: 1,
