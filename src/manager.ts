@@ -12,6 +12,7 @@ import { botSecretKey, deleteBotSecrets, getChannelSpec } from "./channels/catal
 import { createAdapterForBot } from "./channels/factory.ts";
 import { DEFAULT_WEIXIN_BASE_URL, pollWeixinQrStatus, startWeixinQrLogin } from "./channels/weixin-ilink.ts";
 import { removeWhatsappAuthDir, startWhatsAppQrSession } from "./channels/whatsapp-baileys.ts";
+import { CONTEXT_GUIDANCE_MAX_LENGTH, CONTEXT_SOURCE_FIELDS } from "./context-guidance.ts";
 import { detectImageMimeType } from "./image-utils.ts";
 import { ImStateStore } from "./store.ts";
 import type {
@@ -305,6 +306,26 @@ export class ImManager {
 					.map((v) => v.trim())
 					.filter((v) => v.length > 0);
 				patch.allowSenders = list.length > 0 ? list : undefined;
+			}
+			if (input.contextEnhancement === null) {
+				patch.contextEnhancement = undefined;
+			} else if (isRecord(input.contextEnhancement)) {
+				const enabled = input.contextEnhancement.enabled !== false;
+				const rawFields = Array.isArray(input.contextEnhancement.fields)
+					? input.contextEnhancement.fields.filter(
+							(f): f is (typeof CONTEXT_SOURCE_FIELDS)[number] =>
+								typeof f === "string" && CONTEXT_SOURCE_FIELDS.includes(f as never),
+						)
+					: undefined;
+				const rawGuidance =
+					typeof input.contextEnhancement.guidance === "string"
+						? input.contextEnhancement.guidance.trim().slice(0, CONTEXT_GUIDANCE_MAX_LENGTH)
+						: undefined;
+				patch.contextEnhancement = {
+					enabled,
+					...(rawFields && rawFields.length > 0 ? { fields: rawFields } : {}),
+					...(rawGuidance ? { guidance: rawGuidance } : {}),
+				};
 			}
 			const updated = await this.store.patchBot(botId, patch);
 			if (updated === undefined) {

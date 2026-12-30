@@ -82,6 +82,19 @@ export interface SessionHistoryEntry {
 	};
 }
 
+/** 可注入 `<im_source>` 的来源元数据字段名。 */
+export type ContextSourceField = "channel" | "senderId" | "chatId" | "botId" | "sentAt";
+
+/** 机器人级 IM 上下文增强与引导提示词配置。 */
+export interface ContextEnhancementConfig {
+	/** 是否启用 IM 来源与引导词注入（缺省启用） */
+	enabled: boolean;
+	/** 允许注入 `<im_source>` 的字段列表 */
+	fields?: ContextSourceField[];
+	/** 追加到内置 IM 引导词后的自定义提示词 */
+	guidance?: string;
+}
+
 /** 宿主推送的动作帧（只取桥接关心的结构）。 */
 export interface SessionActionFrame {
 	/** 帧类型 */
@@ -222,6 +235,8 @@ export interface BotConfig {
 	allowSenders?: string[];
 	/** 微信扫码账号绑定的默认拥有者 ID（存在时默认仅放行该用户，除非另配 `allowSenders`） */
 	ownerUserId?: string;
+	/** IM 上下文增强与引导提示词配置（缺省启用默认 IM 引导词与基础来源字段） */
+	contextEnhancement?: ContextEnhancementConfig;
 	/** 创建时间（epoch ms） */
 	createdAt: number;
 }

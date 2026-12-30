@@ -9,6 +9,12 @@ import { join } from "node:path";
 import { getChannelSpec } from "./channels/catalog.ts";
 import { extractAssistantText, IM_HELP_TEXT, parseImCommand, splitMessageChunks } from "./commands.ts";
 import {
+	renderImSourceBlock,
+	renderReplyQuoteBlock,
+	resolveEffectiveGuidance,
+	SessionGuidanceTracker,
+} from "./context-guidance.ts";
+import {
 	IMAGE_FILE_FALLBACK_PROMPT,
 	imageBlocksToInboundFiles,
 	isModelImageUnsupportedError,
@@ -112,6 +118,7 @@ export class ImBridge {
 	private readonly activeTurns = new Map<string, ActiveTurn>();
 	private readonly batchBuffers = new Map<string, string[]>();
 	private readonly sessionListCache = new Map<string, SessionListItem[]>();
+	private readonly guidanceTracker = new SessionGuidanceTracker();
 
 	constructor(options: ImBridgeOptions) {
 		this.ctx = options.ctx;
@@ -569,10 +576,30 @@ export class ImBridge {
 		const effectiveCwd = binding.cwd ?? bot.cwd;
 		const inboxDir = effectiveCwd ? join(effectiveCwd, ".facet-im-inbox") : join(this.ctx.dataDir, "inbox", bot.id);
 
-		// 1. 拼装引用上下文与落盘文件清单
+		// 1. 拼装首轮 IM 引导词、来源元数据、引用上下文与落盘文件清单
 		const promptParts: string[] = [];
-		if (message.replyQuote) {
-			promptParts.push(`[引用消息]\n${message.replyQuote}\n[/引用消息]`);
+		const supportsMedia = adapter.sendImage !== undefined || adapter.sendFile !== undefined;
+		const effectiveGuidance = resolveEffectiveGuidance(bot.channel, supportsMedia, bot.contextEnhancement);
+		const guidanceBlock = this.guidanceTracker.consumeIfChanged(sessionId, effectiveGuidance);
+		if (guidanceBlock !== undefined) {
+			promptParts.push(guidanceBlock);
+		}
+		const sourceBlock = renderImSourceBlock(
+			{
+				channel: message.channel,
+				senderId: message.senderId,
+				chatId: message.chatId,
+				botId: bot.id,
+				timestamp: message.timestamp,
+			},
+			bot.contextEnhancement,
+		);
+		if (sourceBlock !== undefined) {
+			promptParts.push(sourceBlock);
+		}
+		const replyBlock = renderReplyQuoteBlock(message.replyQuote);
+		if (replyBlock !== undefined) {
+			promptParts.push(replyBlock);
 		}
 		if (text.length > 0) {
 			promptParts.push(text);

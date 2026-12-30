@@ -221,7 +221,11 @@ describe("ImBridge", () => {
 			timestamp: Date.now(),
 		});
 
-		expect(sendMessage).toHaveBeenCalledWith("sess-1", "请分析这张图片。", { images: [inboundImage] });
+		expect(sendMessage).toHaveBeenCalledWith(
+			"sess-1",
+			expect.stringContaining("请分析这张图片。"),
+			{ images: [inboundImage] },
+		);
 		expect(sentTexts).toEqual([`结果如下：\n![图表](${localImgPath})`]);
 		expect(sentImages).toHaveLength(2);
 		expect(sentImages[0]?.bytes).toEqual(blockPng);
@@ -347,10 +351,12 @@ describe("ImBridge", () => {
 		await bridge.handleMessage({ ...base, messageId: "b1", text: "第一段" });
 		await bridge.handleMessage({ ...base, messageId: "b2", text: "第二段" });
 		await bridge.handleMessage({ ...base, messageId: "b3", text: "/send" });
-		expect(promptCalls[0]?.text).toBe("第一段\n\n第二段");
+		expect(promptCalls[0]?.text).toContain("<im_guidance>");
+		expect(promptCalls[0]?.text).toContain("<im_source>");
+		expect(promptCalls[0]?.text).toContain("第一段\n\n第二段");
 		expect(sentFiles.map((f) => f.fileName)).toEqual(["report.pdf"]);
 
-		// 2. 图片模型不支持自动降级为工作区文件
+		// 2. 图片模型不支持自动降级为工作区文件；同一会话第二轮不再重复注入 <im_guidance>
 		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 		await bridge.handleMessage({
 			...base,
@@ -360,7 +366,8 @@ describe("ImBridge", () => {
 			images: [{ type: "image", data: png.toString("base64"), mimeType: "image/png", name: "a.png" }],
 		});
 		expect(promptCalls[1]?.hasImages).toBe(true);
-		expect(promptCalls[1]?.text).toContain("[引用消息]\n上一条引用\n[/引用消息]");
+		expect(promptCalls[1]?.text).not.toContain("<im_guidance>");
+		expect(promptCalls[1]?.text).toContain("<im_reply_to>\n上一条引用\n</im_reply_to>");
 		expect(promptCalls[2]?.hasImages).toBe(false);
 		expect(promptCalls[2]?.text).toContain("当前会话模型不支持直接接收图片输入");
 	});
