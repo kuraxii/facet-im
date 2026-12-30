@@ -1,7 +1,7 @@
 {
   "id": "facet-im",
   "name": "IM",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "完整接入微信、飞书、钉钉、企业微信、企业微信自建应用、QQ、Slack、Telegram、Discord、WhatsApp、Matrix、iMessage 与邮箱（IMAP/SMTP）13 个渠道。",
   "icon": "message-square",
   "entry": "./dist/server.mjs",
